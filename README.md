@@ -31,6 +31,6 @@ python3 -m src.render --bgm 音乐.mp3        # 用自己的音乐替换合成�
 ## 运行网页
 
 ```bash
-cp build/jiaru_sulian_meiyou_jieti.mp4 web/public/video/jiaru-sulian-meiyou-jieti.mp4
+scripts/encode_web.sh                      # 压缩成网页用的视频与封面（web/public/video/）
 cd web && npm install && npm run dev       # http://127.0.0.1:4317
 ```
