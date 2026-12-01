@@ -1,81 +1,81 @@
 {
-  "duration": 211.0,
+  "duration": 226.8,
   "chapters": [
     {
       "title": "片头",
       "en": "TITLE",
-      "start": 0.0
+      "start": 0
     },
     {
       "title": "序章 三条道路",
       "en": "1991.06  ·  THREE ROADS",
-      "start": 10.0,
+      "start": 9,
       "date": "1991.06"
     },
     {
       "title": "第一章 八月",
       "en": "1991.08.19  ·  THE COUP",
-      "start": 24.0,
+      "start": 23,
       "date": "1991.08"
     },
     {
       "title": "第二章 退潮",
-      "en": "1990–1993  ·  THE EBB",
-      "start": 53.0,
-      "date": "1991.12"
+      "en": "1993.05  ·  THE EBB",
+      "start": 55,
+      "date": "1993.05"
     },
     {
       "title": "第三章 慢车道",
       "en": "1995–1998  ·  THE SLOW LANE",
-      "start": 69.0,
+      "start": 76,
       "date": "1995.03"
     },
     {
       "title": "第四章 新冷战",
       "en": "1999–2004  ·  THE NEW COLD WAR",
-      "start": 86.0,
+      "start": 86,
       "date": "1999.03"
     },
     {
       "title": "第五章 阿姆河",
       "en": "2001.10  ·  THE RIVER",
-      "start": 104.0,
+      "start": 104,
       "date": "2001.10"
     },
     {
       "title": "第六章 管道",
       "en": "2006.01  ·  PIPELINES",
-      "start": 119.0,
+      "start": 126,
       "date": "2006.01"
     },
     {
       "title": "第七章 基辅之冬",
       "en": "2014.02  ·  KIEV WINTER",
-      "start": 134.0,
+      "start": 140,
       "date": "2014.02"
     },
     {
       "title": "第八章 红色航线",
       "en": "2018  ·  RED ROUTES",
-      "start": 152.0,
+      "start": 164,
       "date": "2018.05"
     },
     {
       "title": "第九章 三极世界",
       "en": "2026  ·  THE TRIPOLAR WORLD",
-      "start": 167.0,
+      "start": 181,
       "date": "2026.12"
     },
     {
       "title": "终章 三十五年",
       "en": "EPILOGUE",
-      "start": 183.0,
+      "start": 206,
       "date": "2026.12"
     },
     {
       "title": "片尾",
       "en": "END CARD",
-      "start": 200.0
+      "start": 219
     }
   ],
   "characters": [

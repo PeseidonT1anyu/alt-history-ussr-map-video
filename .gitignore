@@ -1,5 +1,6 @@
 build/
 __pycache__/
 fonts/
+data/raw/
 node_modules/
 web/dist/

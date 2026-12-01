@@ -275,8 +275,7 @@ def mix(total, cues, march_at, adagio_at, external=None):
     """cues: [(time, sfx_name)]"""
     n = int(total * SR)
     if external is not None:
-        music = np.tile(external, int(np.ceil(n / len(external))))[:n]
-        music = norm(music) * env(n, 0.5, 3.0)
+        music = np.tile(external, int(np.ceil(n / len(external))))[:n] / 0.72
     else:
         music = norm(score(total, march_at, adagio_at))
     fx = np.zeros(n)

@@ -9,10 +9,9 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
-from shapely.geometry import MultiPolygon, Polygon
-from shapely.ops import unary_union
 
 from . import audio
+from . import geo
 from . import scenes as S
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,6 +22,7 @@ W, H, FPS = 1920, 1080, 30
 OCEAN = (13, 17, 24)
 GRID = (21, 26, 35)
 NEUTRAL_EDGE = (56, 61, 71)
+RIVER = (44, 70, 102)
 CREAM = (236, 228, 212)
 GRAY = (128, 133, 143)
 RED_TAG = (196, 64, 60)
@@ -103,52 +103,12 @@ def wrap(text, f, width):
     return lines
 
 
-# ================================================================ geometry
-
-def load_countries():
-    data = json.loads((ROOT / "data" / "countries.geojson").read_text())
-    out = []
-    for feat in data["features"]:
-        iso = feat["properties"]["ADM0_A3"]
-        if iso in ("ATA", "ATF"):
-            continue
-        g = feat["geometry"]
-        polys = g["coordinates"] if g["type"] == "MultiPolygon" else [g["coordinates"]]
-        rings, shapes, true_area = [], [], 0.0
-        for poly in polys:
-            ll = np.array(poly[0], dtype=np.float64)
-            if ll[:, 0].max() < -168:
-                ll[:, 0] += 360
-            true_area += Polygon(ll).buffer(0).area * math.cos(math.radians(ll[:, 1].mean()))
-            ring = ll.copy()
-            ring[:, 1] = [merc(v) for v in ring[:, 1]]
-            rings.append(ring)
-            shapes.append(Polygon(ring).buffer(0))
-        bbox = np.array([[r[:, 0].min(), r[:, 1].min(), r[:, 0].max(), r[:, 1].max()] for r in rings])
-        out.append(dict(iso=iso, rings=rings, bbox=bbox, shape=unary_union(shapes), area=true_area))
-    out.sort(key=lambda c: -c["area"])
-    return out
-
-
-def outline_rings(countries, isos):
-    shapes = [c["shape"].buffer(0.2) for c in countries if c["iso"] in isos]
-    if not shapes:
-        return []
-    u = unary_union(shapes).buffer(-0.2)
-    geoms = u.geoms if isinstance(u, MultiPolygon) else [u]
-    return [np.array(g.exterior.coords) for g in geoms if g.area > 0.3]
-
-
 # ================================================================ timeline
 
 class Timeline:
     def __init__(self):
-        t = 0.0
-        self.shots = []
-        for sh in S.SHOTS:
-            self.shots.append(dict(sh, start=t, kind=sh.get("kind", "map")))
-            t += sh["dur"]
-        self.total = t
+        self.shots = [dict(sh, start=sh["t"][0], kind=sh.get("kind", "map")) for sh in S.normalize(S.SHOTS)]
+        self.total = self.shots[-1]["t"][1]
         self.march_at = self.shots[2]["start"]
         self.adagio_at = next(s["start"] for s in self.shots if s.get("music") == "adagio")
 
@@ -239,7 +199,7 @@ class Timeline:
                 cues.append((at(sh["panel"]["pick_at"]), "click"))
             if "event" in sh:
                 cues.append((at(sh["event"]["at"]), "blip"))
-                cues.append((at(sh["event"]["at"]) + 6.0, "click"))
+                cues.append((at(sh["event"]["at"]) + sh["event"]["press"], "click"))
             if "monologue" in sh:
                 m = sh["monologue"]
                 cues.append((at(m["at"]), "blip"))
@@ -373,21 +333,26 @@ def text(d, xy, s, f, fill, anchor="la", shadow=True):
 class Renderer:
     def __init__(self, tl):
         self.tl = tl
-        self.countries = load_countries()
+        self.geo = geo.build()
+        self.lods = self.geo["countries"]
+        self.countries = self.lods["wide"]
         self.world_area = sum(c["area"] for c in self.countries)
         self.terrain = make_terrain()
         self.shade = make_shade()
         self.grain = [make_grain(k) for k in range(6)]
         self.art = {k: make_art(k) for k in ("hall", "bank", "pipe")}
-        cache = {}
-        self.outlines = []
-        for at, groups in tl.faction_events:
-            entry = {}
-            for f, isos in groups.items():
-                if isos not in cache:
-                    cache[isos] = outline_rings(self.countries, isos)
-                entry[f] = cache[isos]
-            self.outlines.append((at, entry))
+        self.outlines = {}
+        for lod, countries in self.lods.items():
+            tol = geo.LODS[lod][1]
+            cache, events = {}, []
+            for at, groups in tl.faction_events:
+                entry = {}
+                for f, isos in groups.items():
+                    if isos not in cache:
+                        cache[isos] = geo.outline_rings(countries, isos, tol)
+                    entry[f] = cache[isos]
+                events.append((at, entry))
+            self.outlines[lod] = events
 
     # ------------------------------------------------------------ map
     def draw_map(self, T, v, sh, local):
@@ -404,6 +369,7 @@ class Renderer:
             if 0 <= y <= H:
                 d.line((0, y, W, y), fill=GRID)
 
+        lod = "near" if span <= 45 else "wide"
         flash = set()
         pulse = 0.0
         if "flash" in sh:
@@ -413,7 +379,7 @@ class Renderer:
                 flash = set(isos)
                 pulse = math.sin(dt / 2.4 * math.pi * 3) ** 2 * (1 - dt / 2.4)
 
-        for c in self.countries:
+        for c in self.lods[lod]:
             if not any(v.visible(b) for b in c["bbox"]):
                 continue
             p, q, k = self.tl.faction_mix(c["iso"], T)
@@ -427,18 +393,61 @@ class Renderer:
                     if len(xy) >= 3:
                         d.polygon(xy, fill=col, outline=edge, width=1)
 
-        if sh.get("tactical"):
-            tile = 512
-            ox = int(-v.cx * v.s) % tile
-            oy = int(v.cy * v.s) % tile
-            tex = self.terrain.crop((ox, oy, ox + W, oy + H))
-            img = Image.blend(img, ImageChops.multiply(img, tex), 0.55)
-            img = ImageChops.add(img, ImageChops.multiply(tex, Image.new("RGB", (W, H), (26, 26, 24))))
+        for r, b in self.geo["lakes"][lod]:
+            if v.visible(b, 0):
+                xy = v.ring(r)
+                if len(xy) >= 3:
+                    d.polygon(xy, fill=OCEAN, outline=mixc(OCEAN, (110, 116, 128), 0.3))
+
+        if span < 220:
+            lines = Image.new("L", (W, H))
+            ld = ImageDraw.Draw(lines)
+            level = int(26 * clamp((220 - span) / 120))
+            for a, b, _ in self.geo["admin1"][lod]:
+                if v.visible(b, 0):
+                    ld.line(v.ring(a), fill=level, width=1)
+            img = ImageChops.add(img, lines.convert("RGB"))
             d = ImageDraw.Draw(img)
 
+        if span < 16:
+            k = clamp((16 - span) / 8)
+            mask = Image.new("L", (W, H))
+            md = ImageDraw.Draw(mask)
+            for r, b in self.geo["urban"]:
+                if v.visible(b, 0):
+                    xy = v.ring(r)
+                    if len(xy) >= 3:
+                        md.polygon(xy, fill=int(255 * k), outline=int(140 * k))
+            city = Image.blend(img, Image.new("RGB", (W, H), (118, 116, 110)), 0.38)
+            img = Image.composite(city, img, mask)
+            d = ImageDraw.Draw(img)
+            for a, b, rank in self.geo["rail"]:
+                if v.visible(b, 0):
+                    d.line(v.ring(a), fill=mixc((0, 0, 0), (60, 60, 60), k), width=1)
+            for a, b, rank in self.geo["roads"]:
+                if rank <= (7 if span > 6 else 10) and v.visible(b, 0):
+                    d.line(v.ring(a), fill=mixc((70, 70, 70), (168, 160, 140), k * (0.8 if rank > 5 else 1.0)),
+                           width=3 if (rank <= 4 and span < 4) else 2 if span < 6 else 1)
+
+        river_rank = 4 if span > 120 else 6 if span > 40 else 9 if span > 8 else 12
+        for a, b, rank in self.geo["rivers"][lod]:
+            if rank <= river_rank and v.visible(b, 0):
+                w = 2 if (rank <= 3 and span < 60) or span < 6 else 1
+                d.line(v.ring(a), fill=RIVER, width=w)
+
+        tile = 512
+        ox = int(-v.cx * v.s * 0.5) % tile
+        oy = int(v.cy * v.s * 0.5) % tile
+        tex = self.terrain.crop((ox, oy, ox + W, oy + H))
+        strength = 0.6 if sh.get("tactical") else 0.28
+        img = Image.blend(img, ImageChops.multiply(img, tex), strength)
+        if sh.get("tactical"):
+            img = ImageChops.add(img, ImageChops.multiply(tex, Image.new("RGB", (W, H), (24, 26, 20))))
+        d = ImageDraw.Draw(img)
+
         # glowing faction borders
-        outlines = self.outlines[0][1]
-        for at, o in self.outlines:
+        outlines = self.outlines[lod][0][1]
+        for at, o in self.outlines[lod]:
             if at <= T:
                 outlines = o
         glow = Image.new("RGB", (W // 2, H // 2))
@@ -575,6 +584,30 @@ class Renderer:
         d.rectangle((x0, ly, x0 + 3, ly + 24), fill=rgba(gcol, a))
         d.text((x0 + 9, ly + 12), name, font=f, fill=rgba((240, 240, 240), a), anchor="lm")
 
+    def draw_cities(self, d, v, sh, local, alpha):
+        span = W / v.s
+        max_rank = 0 if span > 250 else 1 if span > 150 else 2 if span > 90 else 3 if span > 45 else \
+            5 if span > 15 else 7 if span > 4 else 10
+        taken = [v.ll(lab[1], lab[2]) for lab in sh.get("labels", [])]
+        taken += [v.ll(*u[3]) for u in sh.get("units", [])]
+        f = font("sans", 15 if span > 45 else 16)
+        a = 255 * alpha * (0.85 if not sh.get("tactical") else 1.0)
+        placed = 0
+        for c in self.geo["cities"]:
+            if c["rank"] > max_rank:
+                break
+            x, y = v.pt(c["lon"], c["my"])
+            if not (60 < x < W - 160 and 150 < y < H - 120):
+                continue
+            if any(abs(x - tx) < 120 and abs(y - ty) < 40 for tx, ty in taken):
+                continue
+            taken.append((x, y))
+            d.rectangle((x - 2.5, y - 2.5, x + 2.5, y + 2.5), fill=rgba((175, 172, 165), a))
+            d.text((x + 8, y), c["name"], font=f, fill=rgba((150, 150, 148), a), anchor="lm")
+            placed += 1
+            if placed >= 45:
+                break
+
     def draw_label(self, d, v, label, alpha):
         name, lon, lat, *rest = label
         kind = rest[0] if rest else "name"
@@ -631,7 +664,7 @@ class Renderer:
 
         # scale bar + coordinates
         km_per_px = 111.32 * math.cos(math.radians(v.lat_center())) / v.s
-        nice = min((50, 100, 200, 500, 1000, 2000, 5000), key=lambda n: abs(n / km_per_px - 140))
+        nice = min((1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000), key=lambda n: abs(n / km_per_px - 140))
         px = nice / km_per_px
         x1, y = W - 56, H - 64
         d.line((x1 - px, y, x1, y), fill=rgba(GRAY, a), width=2)
@@ -715,7 +748,7 @@ class Renderer:
     def draw_event(self, d, ov, sh, local):
         e = sh["event"]
         start = e["at"] * sh["dur"]
-        dur = min(6.6, sh["dur"] - start - 0.1)
+        dur = min(e["press"] + 0.7, sh["dur"] - start - 0.05)
         al = window(local, start, dur, 0.35, 0.4)
         if al <= 0:
             return
@@ -737,7 +770,7 @@ class Renderer:
         for ln in lines:
             d.text((x0 + 20, y), ln, font=f_body, fill=rgba((210, 205, 195), a))
             y += 27
-        pressed = local - start > 6.0
+        pressed = local - start > e["press"]
         by = y0 + h - 58
         d.rectangle((x0 + 20, by, x0 + w - 20, by + 40),
                     fill=rgba((120, 92, 44) if pressed else (64, 50, 28), a), outline=rgba(GOLD, a))
@@ -768,7 +801,8 @@ class Renderer:
             return
         a = 255 * al
         name, role, faction = S.CHARACTERS[m["who"]]
-        px, py, pw, ph = W - 50 - 220, 600, 220, 270
+        left = m.get("side") == "left"
+        px, py, pw, ph = (50 if left else W - 50 - 220), 600, 220, 270
         self.draw_portrait(ov, px, py, pw, ph, faction, a)
         text(d, (px, py + ph + 12), name, font("serif", 22), rgba(CREAM, a))
         d.text((px, py + ph + 44), role, font=font("sans", 14), fill=rgba(S.FACTIONS[faction][1], a))
@@ -776,9 +810,10 @@ class Renderer:
         f = font("serif_r", 30)
         n_show = int(max(0, local - start - 0.35) * 14)
         bw = max(f.getlength(ln) for ln in lines)
-        qx = px - 40 - bw
+        qx = px + pw + 40 if left else px - 40 - bw
         qy = py + 70
-        d.rectangle((qx - 24, qy - 44, px - 16, qy + len(lines) * 46 + 18), fill=rgba((8, 9, 12), a * 0.55))
+        bx0, bx1 = (px + pw + 16, qx + bw + 24) if left else (qx - 24, px - 16)
+        d.rectangle((bx0, qy - 44, bx1, qy + len(lines) * 46 + 18), fill=rgba((8, 9, 12), a * 0.55))
         d.text((qx, qy - 30), "内心独白  ·  INNER MONOLOGUE", font=font("sans_m", 13), fill=rgba(RED_TAG, a))
         shown = 0
         for k, ln in enumerate(lines):
@@ -936,6 +971,8 @@ class Renderer:
 
         ov = Image.new("RGBA", (W, H))
         d = ImageDraw.Draw(ov)
+        if kind in ("map", "fates", "title"):
+            self.draw_cities(d, v, sh, local, 1.0 if kind == "map" else 0.35)
         if kind == "map":
             for a, b, faction, frac in sh.get("arrows", []):
                 dt = local - frac * sh["dur"]
@@ -961,9 +998,10 @@ class Renderer:
             self.draw_hud(d, v, i, sh, local, hud_a)
         if kind == "map":
             terr_a = ease(local / 0.8) if prev_kind == "title" else 1.0
-            if sh.get("center"):
-                terr_a *= 1 - ease((local - sh["dur"] + 1.0) / 0.8)
-            self.draw_territory(d, T, terr_a)
+            if sh.get("no_territory"):
+                terr_a *= 1 - ease(local / 0.6) if not tl.shots[i - 1].get("no_territory") else 0.0
+            if terr_a > 0:
+                self.draw_territory(d, T, terr_a)
             if "panel" in sh:
                 self.draw_panel(d, sh, local)
             if "event" in sh:
@@ -1021,6 +1059,7 @@ def main():
     ap.add_argument("--out", default=str(BUILD / "jiaru_sulian_meiyou_jieti.mp4"))
     ap.add_argument("--bgm", help="optional music file to use instead of the synthesized score")
     ap.add_argument("--preview", type=float, nargs="*", help="render still PNGs at these seconds and exit")
+    ap.add_argument("--no-sfx", action="store_true", help="don't add synthesized sound effects (e.g. when --bgm already has them)")
     ap.add_argument("--jobs", type=int, default=mp.cpu_count())
     ap.add_argument("--crf", type=int, default=21)
     args = ap.parse_args()
@@ -1043,7 +1082,8 @@ def main():
 
     wav = BUILD / "audio.wav"
     ext = audio.load_any(Path(args.bgm), BUILD) if args.bgm else None
-    audio.save_wav(wav, audio.mix(tl.total, tl.cues, tl.march_at, tl.adagio_at, ext))
+    cues = [] if args.no_sfx else tl.cues
+    audio.save_wav(wav, audio.mix(tl.total, cues, tl.march_at, tl.adagio_at, ext))
 
     frames = int(tl.total * FPS)
     ff = subprocess.Popen([
