@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 FONTS = ROOT / "fonts"
 W, H, FPS = 1920, 1080, 30
+# Layout is written in 1920x1080 units; everything is drawn K times larger (K=2 -> 3840x2160).
+K = 1
 
 OCEAN = (13, 17, 24)
 GRID = (21, 26, 35)
@@ -71,16 +73,73 @@ def window(local, start, dur, fade_in=0.3, fade_out=0.4):
     return ease(t / fade_in) * ease((dur - t) / fade_out)
 
 
+class LFont:
+    """A font measured in layout units but rasterized at K times its size."""
+
+    def __init__(self, path, size):
+        self.size = size
+        self.phys = ImageFont.truetype(path, int(round(size * K)))
+
+    def getlength(self, s):
+        return self.phys.getlength(s) / K
+
+
 @lru_cache(maxsize=None)
 def font(kind, size):
     files = {"serif": "NotoSerifSC-Bold.otf", "serif_r": "NotoSerifSC-Regular.otf",
              "sans": "NotoSansSC-Regular.otf", "sans_m": "NotoSansSC-Medium.otf"}
-    return ImageFont.truetype(str(FONTS / files[kind]), size)
+    return LFont(str(FONTS / files[kind]), size)
 
 
 @lru_cache(maxsize=None)
 def sym_font(size):
-    return ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", size)
+    return LFont("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", size)
+
+
+def sc(xy):
+    if isinstance(xy, (int, float)):
+        return xy * K
+    return tuple(sc(p) for p in xy)
+
+
+def sw(width):
+    return max(1, int(round(width * K)))
+
+
+class D:
+    """ImageDraw that takes layout coordinates and draws them at K times the size."""
+
+    def __init__(self, img):
+        self.d = ImageDraw.Draw(img)
+
+    def line(self, xy, fill=None, width=1, joint=None):
+        self.d.line(sc(xy), fill=fill, width=sw(width), joint=joint)
+
+    def polygon(self, xy, fill=None, outline=None, width=1):
+        self.d.polygon(sc(xy), fill=fill, outline=outline, width=sw(width))
+
+    def rectangle(self, xy, fill=None, outline=None, width=1):
+        self.d.rectangle(sc(xy), fill=fill, outline=outline, width=sw(width))
+
+    def rounded_rectangle(self, xy, radius, fill=None, outline=None, width=1):
+        self.d.rounded_rectangle(sc(xy), radius * K, fill=fill, outline=outline, width=sw(width))
+
+    def ellipse(self, xy, fill=None, outline=None, width=1):
+        self.d.ellipse(sc(xy), fill=fill, outline=outline, width=sw(width))
+
+    def text(self, xy, s, font=None, fill=None, anchor=None):
+        self.d.text(sc(xy), s, font=font.phys, fill=fill, anchor=anchor)
+
+    def textbbox(self, xy, s, font=None, anchor=None):
+        return tuple(c / K for c in self.d.textbbox(sc(xy), s, font=font.phys, anchor=anchor))
+
+
+def new(mode, size, color=0):
+    return Image.new(mode, (int(round(size[0] * K)), int(round(size[1] * K))), color)
+
+
+def paste(dst, img, xy):
+    dst.alpha_composite(img, (int(xy[0] * K), int(xy[1] * K)))
 
 
 def spaced(s):
@@ -230,12 +289,12 @@ def periodic_noise(size, scale, seed):
 def make_terrain():
     n = periodic_noise(512, 1.6, 11) * 0.7 + periodic_noise(512, 0.6, 12) * 0.3
     tile = np.stack([150 + 90 * n, 155 + 85 * n, 140 + 80 * n], -1)
-    big = np.tile(tile, (4, 5, 1))
-    return Image.fromarray(np.clip(big, 0, 255).astype(np.uint8))
+    tile = Image.fromarray(np.clip(tile, 0, 255).astype(np.uint8)).resize((512 * K, 512 * K), Image.BICUBIC)
+    return Image.fromarray(np.tile(np.asarray(tile), (4, 5, 1)))
 
 
 def make_shade():
-    y, x = np.mgrid[0:H, 0:W].astype(np.float32)
+    y, x = np.mgrid[0:H * K, 0:W * K].astype(np.float32) / K
     r = np.sqrt(((x - W / 2) / (W * 0.62)) ** 2 + ((y - H / 2) / (H * 0.62)) ** 2)
     m = 1 - 0.6 * np.clip(r - 0.45, 0, 1) ** 1.2
     return Image.fromarray((np.clip(m, 0, 1) * 255).astype(np.uint8)).convert("RGB")
@@ -243,15 +302,15 @@ def make_shade():
 
 def make_grain(k):
     rng = np.random.default_rng(100 + k)
-    g = rng.integers(0, 12, (H, W), dtype=np.uint8)
+    g = rng.integers(0, 12, (H * K, W * K), dtype=np.uint8)
     return Image.fromarray(g).convert("RGB")
 
 
 def make_art(kind, w=410, h=150):
-    y = np.linspace(0, 1, h)[:, None, None]
+    y = np.linspace(0, 1, h * K)[:, None, None]
     base = np.array([62, 48, 36]) * (1 - y) + np.array([22, 18, 15]) * y
-    img = Image.fromarray(np.broadcast_to(base, (h, w, 3)).astype(np.uint8))
-    d = ImageDraw.Draw(img)
+    img = Image.fromarray(np.broadcast_to(base, (h * K, w * K, 3)).astype(np.uint8))
+    d = D(img)
     sil = (14, 11, 9)
     if kind == "hall":
         d.polygon([(40, h), (w / 2 - 20, 70), (w / 2 + 20, 70), (w - 40, h)], fill=(30, 24, 19))
@@ -278,7 +337,7 @@ def make_art(kind, w=410, h=150):
             d.rectangle((x, 100, x + 8, 114), fill=sil)
             d.rectangle((x - 6, 80, x + 14, 104), fill=(24, 20, 17))
         d.ellipse((w - 110, 16, w - 70, 56), fill=(120, 96, 60))
-    return img.filter(ImageFilter.GaussianBlur(0.6))
+    return img.filter(ImageFilter.GaussianBlur(0.6 * K))
 
 
 # ================================================================ frame helpers
@@ -304,6 +363,12 @@ class View:
         x0, y1 = self.pt(b[0], b[1])
         x1, y0 = self.pt(b[2], b[3])
         return x1 > -pad and x0 < W + pad and y1 > -pad and y0 < H + pad
+
+    def scaled(self, k):
+        pv = View.__new__(View)
+        pv.cx, pv.cy, pv.s = self.cx, self.cy, self.s * k
+        pv.ox, pv.oy = self.ox * k, self.oy * k
+        return pv
 
     def lat_center(self):
         return math.degrees(2 * math.atan(math.exp(math.radians(self.cy))) - math.pi / 2)
@@ -360,18 +425,21 @@ class Renderer:
 
     # ------------------------------------------------------------ map
     def draw_map(self, T, v, sh, local):
-        img = Image.new("RGB", (W, H), OCEAN)
+        # Geometry is drawn straight onto the full-resolution canvas through a scaled view.
+        pv = v.scaled(K)
+        PW, PH = W * K, H * K
+        img = Image.new("RGB", (PW, PH), OCEAN)
         d = ImageDraw.Draw(img)
         span = W / v.s
         step = 15 if span > 200 else 10 if span > 70 else 5 if span > 25 else 1
         for lon in range(-180, 541, step):
-            x, _ = v.pt(lon, 0)
-            if 0 <= x <= W:
-                d.line((x, 0, x, H), fill=GRID)
+            x, _ = pv.pt(lon, 0)
+            if 0 <= x <= PW:
+                d.line((x, 0, x, PH), fill=GRID, width=K)
         for lat in range(-75, 85, step):
-            _, y = v.ll(0, lat)
-            if 0 <= y <= H:
-                d.line((0, y, W, y), fill=GRID)
+            _, y = pv.ll(0, lat)
+            if 0 <= y <= PH:
+                d.line((0, y, PW, y), fill=GRID, width=K)
 
         lod = "near" if span <= 45 else "wide"
         flash = set()
@@ -393,69 +461,70 @@ class Renderer:
                 col = mixc(col, (255, 210, 200), 0.35 * pulse)
             for r, b in zip(c["rings"], c["bbox"]):
                 if v.visible(b):
-                    xy = v.ring(r)
+                    xy = pv.ring(r)
                     if c["iso"] == "CHN" and (b[2] - b[0]) * v.s < 4 and (b[3] - b[1]) * v.s < 4:
-                        x, y = v.pt((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
-                        d.ellipse((x - 2.2, y - 2.2, x + 2.2, y + 2.2), fill=mixc(col, (255, 230, 200), 0.3))
+                        x, y = pv.pt((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+                        r_ = 2.2 * K
+                        d.ellipse((x - r_, y - r_, x + r_, y + r_), fill=mixc(col, (255, 230, 200), 0.3))
                     elif len(xy) >= 3:
-                        d.polygon(xy, fill=col, outline=edge, width=1)
+                        d.polygon(xy, fill=col, outline=edge, width=K)
 
         for r, b in self.geo["lakes"][lod]:
             if v.visible(b, 0):
-                xy = v.ring(r)
+                xy = pv.ring(r)
                 if len(xy) >= 3:
                     d.polygon(xy, fill=OCEAN, outline=mixc(OCEAN, (110, 116, 128), 0.3))
 
         if span < 220:
-            lines = Image.new("L", (W, H))
+            lines = Image.new("L", (PW, PH))
             ld = ImageDraw.Draw(lines)
             level = int(26 * clamp((220 - span) / 120))
             for a, b, _ in self.geo["admin1"][lod]:
                 if v.visible(b, 0):
-                    ld.line(v.ring(a), fill=level, width=1)
+                    ld.line(pv.ring(a), fill=level, width=K)
             img = ImageChops.add(img, lines.convert("RGB"))
             d = ImageDraw.Draw(img)
 
         if span < 16:
             k = clamp((16 - span) / 8)
-            mask = Image.new("L", (W, H))
+            mask = Image.new("L", (PW, PH))
             md = ImageDraw.Draw(mask)
             for r, b in self.geo["urban"]:
                 if v.visible(b, 0):
-                    xy = v.ring(r)
+                    xy = pv.ring(r)
                     if len(xy) >= 3:
-                        md.polygon(xy, fill=int(255 * k), outline=int(140 * k))
-            city = Image.blend(img, Image.new("RGB", (W, H), (118, 116, 110)), 0.38)
+                        md.polygon(xy, fill=int(255 * k), outline=int(140 * k), width=K)
+            city = Image.blend(img, Image.new("RGB", (PW, PH), (118, 116, 110)), 0.38)
             img = Image.composite(city, img, mask)
             d = ImageDraw.Draw(img)
             for a, b, rank in self.geo["rail"]:
                 if v.visible(b, 0):
-                    d.line(v.ring(a), fill=mixc((0, 0, 0), (60, 60, 60), k), width=1)
+                    d.line(pv.ring(a), fill=mixc((0, 0, 0), (60, 60, 60), k), width=K)
             for a, b, rank in self.geo["roads"]:
                 if rank <= (7 if span > 6 else 10) and v.visible(b, 0):
-                    d.line(v.ring(a), fill=mixc((70, 70, 70), (168, 160, 140), k * (0.8 if rank > 5 else 1.0)),
-                           width=3 if (rank <= 4 and span < 4) else 2 if span < 6 else 1)
+                    d.line(pv.ring(a), fill=mixc((70, 70, 70), (168, 160, 140), k * (0.8 if rank > 5 else 1.0)),
+                           width=K * (3 if (rank <= 4 and span < 4) else 2 if span < 6 else 1))
 
         river_rank = 4 if span > 120 else 6 if span > 40 else 9 if span > 8 else 12
         for a, b, rank in self.geo["rivers"][lod]:
             if rank <= river_rank and v.visible(b, 0):
                 w = 2 if (rank <= 3 and span < 60) or span < 6 else 1
-                d.line(v.ring(a), fill=RIVER, width=w)
+                d.line(pv.ring(a), fill=RIVER, width=w * K)
 
         china = mixc(self.faction_color("CHN", T), (230, 220, 200), 0.35)
         for dash in self.geo["dash_line"]:
-            xy = v.ring(dash)
-            if any(0 <= x <= W and 0 <= y <= H for x, y in xy):
-                d.line(xy, fill=china, width=4 if span < 120 else 3 if span < 220 else 2)
+            xy = pv.ring(dash)
+            if any(0 <= x <= PW and 0 <= y <= PH for x, y in xy):
+                d.line(xy, fill=china, width=K * (4 if span < 120 else 3 if span < 220 else 2))
 
-        tile = 512
-        ox = int(-v.cx * v.s * 0.5) % tile
-        oy = int(v.cy * v.s * 0.5) % tile
-        tex = self.terrain.crop((ox, oy, ox + W, oy + H))
+        tile = 512 * K
+        ox = int(-v.cx * pv.s * 0.5) % tile
+        oy = int(v.cy * pv.s * 0.5) % tile
+        tex = self.terrain.crop((ox, oy, ox + PW, oy + PH))
         strength = 0.6 if sh.get("tactical") else 0.28
         img = Image.blend(img, ImageChops.multiply(img, tex), strength)
         if sh.get("tactical"):
-            img = ImageChops.add(img, ImageChops.multiply(tex, Image.new("RGB", (W, H), (24, 26, 20))))
+            img = ImageChops.add(img, ImageChops.multiply(tex, Image.new("RGB", (PW, PH), (24, 26, 20))))
         d = ImageDraw.Draw(img)
 
         # glowing faction borders
@@ -463,7 +532,7 @@ class Renderer:
         for at, o in self.outlines[lod]:
             if at <= T:
                 outlines = o
-        glow = Image.new("RGB", (W // 2, H // 2))
+        glow = Image.new("RGB", (PW // 2, PH // 2))
         gd = ImageDraw.Draw(glow)
         crisp = []
         for f, rings in outlines.items():
@@ -471,19 +540,19 @@ class Renderer:
             if gcol is None:
                 continue
             for r in rings:
-                xy = v.ring(r)
+                xy = pv.ring(r)
                 xs = [p[0] for p in xy]
                 ys = [p[1] for p in xy]
-                if max(xs) < 0 or min(xs) > W or max(ys) < 0 or min(ys) > H:
+                if max(xs) < 0 or min(xs) > PW or max(ys) < 0 or min(ys) > PH:
                     continue
                 gd.line([(x / 2, y / 2) for x, y in xy] + [(xy[0][0] / 2, xy[0][1] / 2)],
-                        fill=mixc(mixc(gcol, (128, 128, 128), 0.3), (0, 0, 0), 0.5), width=6, joint="curve")
+                        fill=mixc(mixc(gcol, (128, 128, 128), 0.3), (0, 0, 0), 0.5), width=6 * K, joint="curve")
                 crisp.append((xy, gcol))
-        glow = glow.filter(ImageFilter.GaussianBlur(9)).resize((W, H), Image.BILINEAR)
+        glow = glow.filter(ImageFilter.GaussianBlur(9 * K)).resize((PW, PH), Image.BILINEAR)
         img = ImageChops.add(img, glow)
         d = ImageDraw.Draw(img)
         for xy, gcol in crisp:
-            d.line(xy + xy[:1], fill=mixc(gcol, (255, 255, 255), 0.15), width=2, joint="curve")
+            d.line(xy + xy[:1], fill=mixc(gcol, (255, 255, 255), 0.15), width=2 * K, joint="curve")
         return img
 
     # ------------------------------------------------------------ map overlays
@@ -778,7 +847,7 @@ class Renderer:
         d.text((x0 + 20, y0 + 82), e["en"], font=font("sans", 12), fill=rgba(GRAY, a))
         art = self.art[e["art"]].convert("RGBA")
         art.putalpha(int(a))
-        ov.alpha_composite(art, (int(x0 + 20), y0 + 106))
+        paste(ov, art, (x0 + 20, y0 + 106))
         y = y0 + 106 + 150 + 16
         for ln in lines:
             d.text((x0 + 20, y), ln, font=f_body, fill=rgba((210, 205, 195), a))
@@ -791,10 +860,10 @@ class Renderer:
 
     def draw_portrait(self, ov, x0, y0, w, h, faction, a):
         fill, gcol = S.FACTIONS[faction]
-        y = np.linspace(0, 1, h)[:, None, None]
+        y = np.linspace(0, 1, h * K)[:, None, None]
         base = np.array(mixc(fill, (0, 0, 0), 0.55)) * (1 - y) + np.array([8, 8, 10]) * y
-        img = Image.fromarray(np.broadcast_to(base, (h, w, 3)).astype(np.uint8)).convert("RGBA")
-        d = ImageDraw.Draw(img)
+        img = Image.fromarray(np.broadcast_to(base, (h * K, w * K, 3)).astype(np.uint8)).convert("RGBA")
+        d = D(img)
         cx = w / 2
         rim = rgba(mixc(gcol, (255, 255, 255), 0.2), 140)
         d.ellipse((cx - 72 - 2, h * 0.6 - 2, cx + 72 + 2, h * 1.25), fill=rim)
@@ -802,8 +871,8 @@ class Renderer:
         d.ellipse((cx - 38 - 2, h * 0.24 - 2, cx + 38 + 2, h * 0.58 + 2), fill=rim)
         d.ellipse((cx - 38, h * 0.24, cx + 38, h * 0.58), fill=(10, 10, 12, 255))
         d.rectangle((0, 0, w - 1, h - 1), outline=(150, 132, 96, 255), width=2)
-        img.putalpha(ImageChops.multiply(img.getchannel("A"), Image.new("L", (w, h), int(a))))
-        ov.alpha_composite(img, (int(x0), int(y0)))
+        img.putalpha(ImageChops.multiply(img.getchannel("A"), Image.new("L", img.size, int(a))))
+        paste(ov, img, (x0, y0))
 
     def draw_monologue(self, d, ov, sh, local):
         m = sh["monologue"]
@@ -852,8 +921,8 @@ class Renderer:
         fe = font("sans_m", 16)
         tw = int(max(f.getlength(st["text"]), fe.getlength(spaced(st["en"]))) + 90)
         th = 150
-        img = Image.new("RGBA", (tw + 20, th + 20))
-        d = ImageDraw.Draw(img)
+        img = new("RGBA", (tw + 20, th + 20))
+        d = D(img)
         d.rectangle((10, 10, tw + 10, th + 10), fill=(20, 16, 14, 225), outline=CREAM + (255,), width=4)
         d.rectangle((18, 18, tw + 2, th + 2), outline=CREAM + (160,), width=1)
         d.text((tw / 2 + 10, 72), st["text"], font=f, fill=CREAM + (255,), anchor="mm")
@@ -861,20 +930,20 @@ class Renderer:
         img = img.rotate(5, resample=Image.BICUBIC, expand=True)
         img = img.resize((int(img.width * scale), int(img.height * scale)), Image.BICUBIC)
         img.putalpha(ImageChops.multiply(img.getchannel("A"), Image.new("L", img.size, int(255 * al))))
-        ov.alpha_composite(img, (int(W / 2 - img.width / 2), int(H / 2 - 60 - img.height / 2)))
+        paste(ov, img, (W / 2 - img.width / K / 2, H / 2 - 60 - img.height / K / 2))
 
     def draw_glow_title(self, ov, s, f, center, al, glow_color=(255, 235, 210), spread=14):
         tw, th = int(f.getlength(s)) + 120, int(f.size * 1.6)
-        mask = Image.new("L", (tw, th))
-        ImageDraw.Draw(mask).text((tw / 2, th / 2), s, font=f, anchor="mm", fill=255)
-        glow = mask.filter(ImageFilter.GaussianBlur(spread))
-        layer = Image.new("RGBA", (tw, th), glow_color + (0,))
+        mask = new("L", (tw, th))
+        D(mask).text((tw / 2, th / 2), s, font=f, anchor="mm", fill=255)
+        glow = mask.filter(ImageFilter.GaussianBlur(spread * K))
+        layer = new("RGBA", (tw, th), glow_color + (0,))
         layer.putalpha(glow.point(lambda v: int(v * 0.55 * al)))
-        x, y = int(center[0] - tw / 2), int(center[1] - th / 2)
-        ov.alpha_composite(layer, (x, y))
-        solid = Image.new("RGBA", (tw, th), CREAM + (0,))
+        x, y = center[0] - tw / 2, center[1] - th / 2
+        paste(ov, layer, (x, y))
+        solid = new("RGBA", (tw, th), CREAM + (0,))
         solid.putalpha(mask.point(lambda v: int(v * al)))
-        ov.alpha_composite(solid, (x, y))
+        paste(ov, solid, (x, y))
 
     def draw_title(self, d, ov, local, dur):
         out = 1 - ease((local - (dur - 0.9)) / 0.8)
@@ -977,13 +1046,13 @@ class Renderer:
         if kind == "end":
             dim = lerp(0.3, 0.14, ease(local / 1.0))
         if dim is not None and dim < 1.0:
-            img = Image.blend(Image.new("RGB", (W, H), (6, 7, 10)), img, dim)
+            img = Image.blend(new("RGB", (W, H), (6, 7, 10)), img, dim)
 
         img = ImageChops.multiply(img, self.shade)
         img = ImageChops.add(img, self.grain[n % 6], 1.0, -6)
 
-        ov = Image.new("RGBA", (W, H))
-        d = ImageDraw.Draw(ov)
+        ov = new("RGBA", (W, H))
+        d = D(ov)
         if kind in ("map", "fates", "title"):
             self.draw_cities(d, v, sh, local, 1.0 if kind == "map" else 0.35)
         if kind == "map":
@@ -1038,7 +1107,7 @@ class Renderer:
         img = img.convert("RGB")
         fade = min(1.0, T / 1.0, (tl.total - T) / 2.0)
         if fade < 1.0:
-            img = Image.blend(Image.new("RGB", (W, H)), img, max(0.0, fade))
+            img = Image.blend(new("RGB", (W, H)), img, max(0.0, fade))
         return img
 
 
@@ -1075,7 +1144,10 @@ def main():
     ap.add_argument("--no-sfx", action="store_true", help="don't add synthesized sound effects (e.g. when --bgm already has them)")
     ap.add_argument("--jobs", type=int, default=mp.cpu_count())
     ap.add_argument("--crf", type=int, default=21)
+    ap.add_argument("--scale", type=int, default=1, help="2 renders 3840x2160 (4K)")
     args = ap.parse_args()
+    global K
+    K = args.scale
     BUILD.mkdir(exist_ok=True)
     if not (FONTS / "NotoSerifSC-Bold.otf").exists():
         sys.exit("fonts missing: run scripts/fetch_fonts.sh first")
@@ -1101,7 +1173,7 @@ def main():
     frames = int(tl.total * FPS)
     ff = subprocess.Popen([
         "ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-        "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-i", str(wav),
+        "-s", f"{W * K}x{H * K}", "-r", str(FPS), "-i", "-", "-i", str(wav),
         "-c:v", "libx264", "-preset", "medium", "-crf", str(args.crf), "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", args.out,
     ], stdin=subprocess.PIPE)
