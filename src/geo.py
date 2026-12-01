@@ -10,14 +10,22 @@ from shapely.ops import unary_union
 
 ROOT = Path(__file__).resolve().parent.parent
 RAW = ROOT / "data" / "raw"
-CACHE = ROOT / "build" / "geo_v4.pkl"
+CACHE = ROOT / "build" / "geo_v6.pkl"
 
-# level of detail: (countries file, simplify tolerance in degrees)
-LODS = {
-    "wide": ("ne_50m_admin_0_countries", 0.06),
-    "near": ("ne_10m_admin_0_countries", 0.008),
-}
-ALIASES = {"KAB": "KAZ", "SAH": "MAR", "SDS": "SSD", "KOS": "SRB"}
+# Natural Earth's China point-of-view edition: Taiwan, South Tibet (藏南), Aksai Chin and the
+# South China Sea islands are drawn as part of China. It only exists at 1:10m, so the wide
+# level of detail simplifies the same file harder.
+COUNTRIES = "ne_10m_admin_0_countries_chn"
+LODS = {"wide": 0.06, "near": 0.008}
+ALIASES = {"KAB": "KAZ", "SAH": "MAR", "SDS": "SSD", "KOS": "SRB",
+           "HKG": "CHN", "MAC": "CHN", "SCR": "CHN", "TWN": "CHN"}
+# Dongsha (Pratas) is missing from the source data.
+EXTRA = {"CHN": [[(116.68, 20.73), (116.73, 20.73), (116.74, 20.70), (116.70, 20.68), (116.67, 20.70), (116.68, 20.73)]]}
+# South China Sea dashed line (十段线), each dash as (lon, lat) endpoints.
+DASH_LINE = [((109.95, 16.9), (110.2, 15.6)), ((110.0, 13.2), (109.85, 11.9)), ((109.5, 9.2), (109.3, 7.9)),
+             ((110.0, 5.6), (111.1, 4.6)), ((112.1, 3.95), (113.3, 4.0)), ((114.8, 5.8), (115.7, 6.9)),
+             ((117.0, 8.7), (117.8, 9.8)), ((118.6, 12.0), (118.95, 13.4)), ((119.3, 16.3), (119.45, 17.7)),
+             ((122.55, 23.0), (122.75, 24.3))]
 SKIP = {"ATA", "ATF"}
 
 
@@ -48,9 +56,12 @@ def _load(name):
 
 
 def load_countries(lod):
-    fname, tol = LODS[lod]
+    tol = LODS[lod]
     out = {}
-    for feat in _load(fname):
+    feats = _load(COUNTRIES) + [
+        dict(properties=dict(ADM0_A3=iso), geometry=dict(type="Polygon", coordinates=[ring]))
+        for iso, rings in EXTRA.items() for ring in rings]
+    for feat in feats:
         p = feat["properties"]
         iso = ALIASES.get(p["ADM0_A3"], p["ADM0_A3"])
         if iso in SKIP:
@@ -64,12 +75,14 @@ def load_countries(lod):
                 continue
             area = Polygon(true).buffer(0).area * math.cos(math.radians(true[:, 1].mean()))
             simp = g.simplify(tol, preserve_topology=True)
+            if iso == "CHN" and (simp.is_empty or simp.area < tol * tol * 4):
+                simp = g
             geoms = simp.geoms if isinstance(simp, MultiPolygon) else [simp]
             c = out.setdefault(iso, dict(iso=iso, rings=[], bbox=[], shapes=[], area=0.0))
             c["area"] += area
             c["shapes"].append(g)
             for sg in geoms:
-                if sg.is_empty or sg.area < tol * tol * 4:
+                if sg.is_empty or (sg.area < tol * tol * 4 and iso != "CHN"):
                     continue
                 r = np.array(sg.exterior.coords)
                 c["rings"].append(r)
@@ -144,6 +157,7 @@ def build():
                 "near": load_lines("ne_10m_rivers_lake_centerlines", 0.005)},
         lakes={"wide": load_lakes("ne_50m_lakes", 0.04), "near": load_lakes("ne_10m_lakes", 0.005)},
         cities=load_cities(),
+        dash_line=[np.array([(lon, merc(lat)) for lon, lat in dash]) for dash in DASH_LINE],
         roads=load_lines("ne_10m_roads", 0.002),
         rail=load_lines("ne_10m_railroads", 0.002),
         urban=load_lakes("ne_10m_urban_areas", 0.002),

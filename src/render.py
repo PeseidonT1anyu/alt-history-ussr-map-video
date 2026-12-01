@@ -343,7 +343,7 @@ class Renderer:
         self.art = {k: make_art(k) for k in ("hall", "bank", "pipe")}
         self.outlines = {}
         for lod, countries in self.lods.items():
-            tol = geo.LODS[lod][1]
+            tol = geo.LODS[lod]
             cache, events = {}, []
             for at, groups in tl.faction_events:
                 entry = {}
@@ -353,6 +353,10 @@ class Renderer:
                     entry[f] = cache[isos]
                 events.append((at, entry))
             self.outlines[lod] = events
+
+    def faction_color(self, iso, T):
+        p, q, k = self.tl.faction_mix(iso, T)
+        return mixc(S.FACTIONS[p][0], S.FACTIONS[q][0], k)
 
     # ------------------------------------------------------------ map
     def draw_map(self, T, v, sh, local):
@@ -390,7 +394,10 @@ class Renderer:
             for r, b in zip(c["rings"], c["bbox"]):
                 if v.visible(b):
                     xy = v.ring(r)
-                    if len(xy) >= 3:
+                    if c["iso"] == "CHN" and (b[2] - b[0]) * v.s < 4 and (b[3] - b[1]) * v.s < 4:
+                        x, y = v.pt((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+                        d.ellipse((x - 2.2, y - 2.2, x + 2.2, y + 2.2), fill=mixc(col, (255, 230, 200), 0.3))
+                    elif len(xy) >= 3:
                         d.polygon(xy, fill=col, outline=edge, width=1)
 
         for r, b in self.geo["lakes"][lod]:
@@ -434,6 +441,12 @@ class Renderer:
             if rank <= river_rank and v.visible(b, 0):
                 w = 2 if (rank <= 3 and span < 60) or span < 6 else 1
                 d.line(v.ring(a), fill=RIVER, width=w)
+
+        china = mixc(self.faction_color("CHN", T), (230, 220, 200), 0.35)
+        for dash in self.geo["dash_line"]:
+            xy = v.ring(dash)
+            if any(0 <= x <= W and 0 <= y <= H for x, y in xy):
+                d.line(xy, fill=china, width=4 if span < 120 else 3 if span < 220 else 2)
 
         tile = 512
         ox = int(-v.cx * v.s * 0.5) % tile
