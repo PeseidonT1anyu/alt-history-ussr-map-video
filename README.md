@@ -15,6 +15,7 @@
 
 - `src/scenes.py` — 分镜脚本，所有时间都是绝对秒数
 - `src/geo.py` — 地图图层的读取、投影、分级简化与缓存
+- `src/scenes_japan.py` — 《假如日本没有无条件投降》分镜（同一节拍时间线，1945 年四国分区方案）
 - `src/render.py` — 时间线与逐帧绘制，管道输出给 ffmpeg；同时导出 `web/src/chapters.json`
 - `src/audio.py` — 合成配乐、音效与混音
 - `web/` — Vite 网页：播放器、章节跳转、人物结局、下载
@@ -30,6 +31,7 @@ scripts/fetch_data.sh                                    # Natural Earth 地图�
 python3 -m src.render --bgm 参考视频.mp4 --no-sfx          # 用参考视频音轨，输出 build/jiaru_sulian_meiyou_jieti.mp4
 python3 -m src.render                                    # 用原创合成配乐
 python3 -m src.render --preview 30 95.5                  # 指定秒数导出预览 PNG
+python3 -m src.render --film japan --bgm 参考视频.mp4 --no-sfx   # 第二部《假如日本没有无条件投降》（手机端放大字幕/UI）
 ```
 
 ## 运行网页
