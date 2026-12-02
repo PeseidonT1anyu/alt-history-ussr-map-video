@@ -23,6 +23,15 @@ FACTIONS = {
     "NEUTRAL": ((38, 42, 50), None),
 }
 
+HUD_TAG = "U N I O N   Y E A R"
+FLAGS = {"NATO": "us", "UNREST": "ua", "SU": "su"}
+
+
+def date_note(cur):
+    year = int(cur[:4]) if cur[:4].isdigit() else 1991
+    return f"联盟第 {year - 1990} 年"
+
+
 TERRITORY = [("SU", "苏维埃主权共和国联盟"), ("NATO", "北大西洋公约组织"),
              ("CHINA", "中华人民共和国"), ("ALLY", "联盟友好国家")]
 
@@ -288,7 +297,7 @@ def normalize(shots):
             return (x - s) / d
 
         n = dict(sh, dur=d)
-        for key in ("date", "subs", "changes"):
+        for key in ("date", "subs", "changes", "hatch"):
             if key in sh:
                 n[key] = [(f(a), v) for a, v in sh[key]]
         if "flash" in sh:
@@ -296,8 +305,9 @@ def normalize(shots):
         for key in ("arrows", "arcs"):
             if key in sh:
                 n[key] = [(a, b, c, f(x)) for a, b, c, x in sh[key]]
-        if "pulses" in sh:
-            n["pulses"] = [(p, f(x)) for p, x in sh["pulses"]]
+        for key in ("pulses", "nukes"):
+            if key in sh:
+                n[key] = [(p, f(x)) for p, x in sh[key]]
         if "units" in sh:
             n["units"] = [(*u[:5], f(u[5])) for u in sh["units"]]
         for key in ("stamp", "monologue", "center"):

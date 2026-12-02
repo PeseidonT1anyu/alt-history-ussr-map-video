@@ -167,6 +167,102 @@ def build():
     return data
 
 
+def _rings(shape, tol):
+    simp = shape.simplify(tol, preserve_topology=True)
+    geoms = simp.geoms if hasattr(simp, "geoms") else [simp]
+    rings, bbox = [], []
+    for g in geoms:
+        if g.is_empty or not isinstance(g, Polygon) or g.area < tol * tol * 2:
+            continue
+        r = np.array(g.exterior.coords)
+        rings.append(r)
+        bbox.append([r[:, 0].min(), r[:, 1].min(), r[:, 0].max(), r[:, 1].max()])
+    return rings, np.array(bbox).reshape(-1, 4)
+
+
+def _merc_poly(lonlat):
+    return Polygon([(lon, merc(lat)) for lon, lat in lonlat])
+
+
+def build_film(name, base, spec):
+    """Film-specific map pieces.
+
+    regions  -- extra filled areas (e.g. prefectures, a carved-out Karafuto) that take part in
+                faction colouring like countries; `drop` removes whole countries they replace.
+    overlays -- hatched areas showing military control without changing the sovereign colour.
+    """
+    cache = ROOT / "build" / f"film_{name}_v1.pkl"
+    if cache.exists():
+        return pickle.loads(cache.read_bytes())
+    admin1, adm0_of = {}, {}
+    wanted = {c for r in spec.get("regions", []) for c in r.get("admin1", [])}
+    wanted |= {c for o in spec.get("overlays", {}).values() for c in o.get("src", []) if "-" in c}
+    wanted_countries = {r["admin1_country"] for r in spec.get("regions", []) if "admin1_country" in r}
+    for feat in _load("ne_10m_admin_1_states_provinces"):
+        p = feat["properties"]
+        code = p.get("iso_3166_2")
+        if code in wanted or p.get("adm0_a3") in wanted_countries:
+            parts = []
+            for poly in _polys(feat["geometry"] or {"type": None}):
+                ring, _ = _merc_coords(poly[0])
+                parts.append(Polygon(ring).buffer(0))
+            admin1[code] = unary_union(parts)
+            adm0_of[code] = p.get("adm0_a3")
+    near = {c["iso"]: c for c in base["countries"]["near"]}
+
+    def source(key):
+        if key in admin1:
+            return admin1[key]
+        if key in near:
+            return near[key]["shape"]
+        return regions_shape[key]
+
+    regions_shape, carve = {}, {}
+    for r in spec.get("regions", []):
+        if "admin1_country" in r:
+            for code, g in admin1.items():
+                if adm0_of[code] == r["admin1_country"] and code not in regions_shape:
+                    regions_shape[code] = g
+            continue
+        g = unary_union([source(k) for k in r.get("admin1", [])] or [near[r["parent"]]["shape"]])
+        if "clip" in r:
+            g = g.intersection(_merc_poly(r["clip"]))
+        if "minus" in r:
+            g = g.difference(_merc_poly(r["minus"]))
+        regions_shape[r["id"]] = g
+        if "parent" in r:
+            carve.setdefault(r["parent"], []).append(g)
+    for code in spec.get("skip_regions", []):
+        regions_shape.pop(code, None)
+
+    overlays = {}
+    for oid, o in spec.get("overlays", {}).items():
+        g = unary_union([source(k) for k in o["src"]])
+        if "clip" in o:
+            g = g.intersection(_merc_poly(o["clip"]))
+        for m in o.get("minus", []):
+            g = g.difference(source(m) if isinstance(m, str) else _merc_poly(m))
+        overlays[oid] = g.buffer(0)
+
+    out = dict(lods={}, overlays={})
+    for lod, tol in LODS.items():
+        items = []
+        for c in base["countries"][lod]:
+            if c["iso"] in spec.get("drop", []):
+                continue
+            if c["iso"] in carve:
+                c = dict(c, shape=c["shape"].difference(unary_union(carve[c["iso"]])))
+            items.append(c)
+        for rid, g in regions_shape.items():
+            rings, bbox = _rings(g, tol)
+            if rings:
+                items.append(dict(iso=rid, rings=rings, bbox=bbox, shape=g.simplify(tol * 2), area=0.0))
+        out["lods"][lod] = items
+        out["overlays"][lod] = {oid: _rings(g, tol) for oid, g in overlays.items()}
+    cache.write_bytes(pickle.dumps(out))
+    return out
+
+
 def outline_rings(countries, isos, tol):
     shapes = [c["shape"].buffer(tol * 3) for c in countries if c["iso"] in isos]
     if not shapes:

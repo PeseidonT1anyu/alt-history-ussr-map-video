@@ -1,4 +1,5 @@
 import argparse
+import importlib
 import json
 import math
 import multiprocessing as mp
@@ -14,12 +15,20 @@ from . import audio
 from . import geo
 from . import scenes as S
 
+FILM = "ussr"
+FILMS = {"ussr": "src.scenes", "japan": "src.scenes_japan"}
+OUTPUTS = {"ussr": "jiaru_sulian_meiyou_jieti", "japan": "jiaru_riben_meiyou_wutiaojian_touxiang"}
+
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 FONTS = ROOT / "fonts"
 W, H, FPS = 1920, 1080, 30
 # Layout is written in 1920x1080 units; everything is drawn K times larger (K=2 -> 3840x2160).
 K = 1
+# On-screen elements are laid out in a (W/Z)x(H/Z) space and drawn Z times larger.
+Z = 1.0
+UK = 1.0
+UW, UH = W, H
 
 OCEAN = (13, 17, 24)
 GRID = (21, 26, 35)
@@ -74,14 +83,19 @@ def window(local, start, dur, fade_in=0.3, fade_out=0.4):
 
 
 class LFont:
-    """A font measured in layout units but rasterized at K times its size."""
+    """A font measured in layout units and rasterized at whatever scale it is drawn at."""
 
     def __init__(self, path, size):
-        self.size = size
-        self.phys = ImageFont.truetype(path, int(round(size * K)))
+        self.path, self.size = path, size
+        self._at = {}
+
+    def at(self, k):
+        if k not in self._at:
+            self._at[k] = ImageFont.truetype(self.path, max(1, int(round(self.size * k))))
+        return self._at[k]
 
     def getlength(self, s):
-        return self.phys.getlength(s) / K
+        return self.at(UK).getlength(s) / UK
 
 
 @lru_cache(maxsize=None)
@@ -96,50 +110,57 @@ def sym_font(size):
     return LFont("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", size)
 
 
-def sc(xy):
+def sc(xy, k):
     if isinstance(xy, (int, float)):
-        return xy * K
-    return tuple(sc(p) for p in xy)
-
-
-def sw(width):
-    return max(1, int(round(width * K)))
+        return xy * k
+    return tuple(sc(p, k) for p in xy)
 
 
 class D:
-    """ImageDraw that takes layout coordinates and draws them at K times the size."""
+    """ImageDraw that takes layout coordinates and draws them k times larger (default: UI scale)."""
 
-    def __init__(self, img):
+    def __init__(self, img, k=None):
         self.d = ImageDraw.Draw(img)
+        self.k = UK if k is None else k
+
+    def _w(self, width):
+        return max(1, int(round(width * self.k)))
 
     def line(self, xy, fill=None, width=1, joint=None):
-        self.d.line(sc(xy), fill=fill, width=sw(width), joint=joint)
+        self.d.line(sc(xy, self.k), fill=fill, width=self._w(width), joint=joint)
 
     def polygon(self, xy, fill=None, outline=None, width=1):
-        self.d.polygon(sc(xy), fill=fill, outline=outline, width=sw(width))
+        self.d.polygon(sc(xy, self.k), fill=fill, outline=outline, width=self._w(width))
 
     def rectangle(self, xy, fill=None, outline=None, width=1):
-        self.d.rectangle(sc(xy), fill=fill, outline=outline, width=sw(width))
+        self.d.rectangle(sc(xy, self.k), fill=fill, outline=outline, width=self._w(width))
 
     def rounded_rectangle(self, xy, radius, fill=None, outline=None, width=1):
-        self.d.rounded_rectangle(sc(xy), radius * K, fill=fill, outline=outline, width=sw(width))
+        self.d.rounded_rectangle(sc(xy, self.k), radius * self.k, fill=fill, outline=outline, width=self._w(width))
 
     def ellipse(self, xy, fill=None, outline=None, width=1):
-        self.d.ellipse(sc(xy), fill=fill, outline=outline, width=sw(width))
+        self.d.ellipse(sc(xy, self.k), fill=fill, outline=outline, width=self._w(width))
 
-    def text(self, xy, s, font=None, fill=None, anchor=None):
-        self.d.text(sc(xy), s, font=font.phys, fill=fill, anchor=anchor)
+    def text(self, xy, s, font=None, fill=None, anchor=None, stroke=0, stroke_fill=None):
+        self.d.text(sc(xy, self.k), s, font=font.at(self.k), fill=fill, anchor=anchor,
+                    stroke_width=int(round(stroke * self.k)), stroke_fill=stroke_fill)
 
     def textbbox(self, xy, s, font=None, anchor=None):
-        return tuple(c / K for c in self.d.textbbox(sc(xy), s, font=font.phys, anchor=anchor))
+        return tuple(c / self.k for c in self.d.textbbox(sc(xy, self.k), s, font=font.at(self.k), anchor=anchor))
 
 
-def new(mode, size, color=0):
-    return Image.new(mode, (int(round(size[0] * K)), int(round(size[1] * K))), color)
+def new(mode, size, color=0, k=None):
+    k = UK if k is None else k
+    return Image.new(mode, (int(round(size[0] * k)), int(round(size[1] * k))), color)
 
 
 def paste(dst, img, xy):
-    dst.alpha_composite(img, (int(xy[0] * K), int(xy[1] * K)))
+    dst.alpha_composite(img, (int(xy[0] * UK), int(xy[1] * UK)))
+
+
+def ui(xy):
+    """Map-space pixel position -> UI layout position."""
+    return xy[0] / Z, xy[1] / Z
 
 
 def spaced(s):
@@ -181,7 +202,22 @@ class Timeline:
                     self.keys.setdefault(iso, [(-1e9, "NEUTRAL")]).append((at, f))
                     state[iso] = f
                 self.faction_events.append((at + COLOR_FADE * 0.5, self._groups(state)))
+        self.hkeys = {o: [(-1e9, f)] for o, f in getattr(S, "INITIAL_HATCH", {}).items()}
+        for sh in self.shots:
+            for frac, changes in sh.get("hatch", []):
+                at = sh["start"] + frac * sh["dur"]
+                for o, f in changes.items():
+                    self.hkeys.setdefault(o, [(-1e9, None)]).append((at, f))
         self.cues = self._cues()
+
+    def hatch_mix(self, oid, T):
+        ks = self.hkeys.get(oid)
+        if not ks:
+            return None, None, 1.0
+        idx = max(k for k, (kt, _) in enumerate(ks) if kt <= T)
+        if idx == 0:
+            return ks[0][1], ks[0][1], 1.0
+        return ks[idx - 1][1], ks[idx][1], ease((T - ks[idx][0]) / COLOR_FADE)
 
     @staticmethod
     def _groups(state):
@@ -300,6 +336,12 @@ def make_shade():
     return Image.fromarray((np.clip(m, 0, 1) * 255).astype(np.uint8)).convert("RGB")
 
 
+def make_stripes():
+    y, x = np.mgrid[0:H * K, 0:W * K]
+    band = ((x + y) // max(1, int(7 * K))) % 2 == 0
+    return Image.fromarray((band * 255).astype(np.uint8))
+
+
 def make_grain(k):
     rng = np.random.default_rng(100 + k)
     g = rng.integers(0, 12, (H * K, W * K), dtype=np.uint8)
@@ -307,9 +349,10 @@ def make_grain(k):
 
 
 def make_art(kind, w=410, h=150):
-    y = np.linspace(0, 1, h * K)[:, None, None]
+    ph, pw = int(round(h * UK)), int(round(w * UK))
+    y = np.linspace(0, 1, ph)[:, None, None]
     base = np.array([62, 48, 36]) * (1 - y) + np.array([22, 18, 15]) * y
-    img = Image.fromarray(np.broadcast_to(base, (h * K, w * K, 3)).astype(np.uint8))
+    img = Image.fromarray(np.broadcast_to(base, (ph, pw, 3)).astype(np.uint8))
     d = D(img)
     sil = (14, 11, 9)
     if kind == "hall":
@@ -337,7 +380,7 @@ def make_art(kind, w=410, h=150):
             d.rectangle((x, 100, x + 8, 114), fill=sil)
             d.rectangle((x - 6, 80, x + 14, 104), fill=(24, 20, 17))
         d.ellipse((w - 110, 16, w - 70, 56), fill=(120, 96, 60))
-    return img.filter(ImageFilter.GaussianBlur(0.6 * K))
+    return img.filter(ImageFilter.GaussianBlur(0.6 * UK))
 
 
 # ================================================================ frame helpers
@@ -400,8 +443,13 @@ class Renderer:
         self.tl = tl
         self.geo = geo.build()
         self.lods = self.geo["countries"]
+        self.overlays = {}
+        if hasattr(S, "MAP"):
+            film = geo.build_film(FILM, self.geo, S.MAP)
+            self.lods, self.overlays = film["lods"], film["overlays"]
         self.countries = self.lods["wide"]
-        self.world_area = sum(c["area"] for c in self.countries)
+        self.world_area = sum(c["area"] for c in self.countries) or 1.0
+        self.stripes = make_stripes() if self.overlays else None
         self.terrain = make_terrain()
         self.shade = make_shade()
         self.grain = [make_grain(k) for k in range(6)]
@@ -517,6 +565,10 @@ class Renderer:
             if any(0 <= x <= PW and 0 <= y <= PH for x, y in xy):
                 d.line(xy, fill=china, width=K * (4 if span < 120 else 3 if span < 220 else 2))
 
+        if self.overlays:
+            img = self.draw_hatch(img, pv, lod, T)
+            d = ImageDraw.Draw(img)
+
         tile = 512 * K
         ox = int(-v.cx * pv.s * 0.5) % tile
         oy = int(v.cy * pv.s * 0.5) % tile
@@ -553,6 +605,41 @@ class Renderer:
         d = ImageDraw.Draw(img)
         for xy, gcol in crisp:
             d.line(xy + xy[:1], fill=mixc(gcol, (255, 255, 255), 0.15), width=2 * K, joint="curve")
+        return img
+
+    def draw_hatch(self, img, pv, lod, T):
+        PW, PH = W * K, H * K
+        masks = {}
+        for oid, (rings, bbox) in self.overlays[lod].items():
+            p, q, k = self.tl.hatch_mix(oid, T)
+            for f, a in ((p, 1 - k), (q, k)):
+                if f is None or a <= 0.01:
+                    continue
+                polys = []
+                for r in rings:
+                    xy = pv.ring(r)
+                    if len(xy) < 3:
+                        continue
+                    xs = [x for x, _ in xy]
+                    ys = [y for _, y in xy]
+                    if max(xs) < 0 or min(xs) > PW or max(ys) < 0 or min(ys) > PH:
+                        continue
+                    polys.append(xy)
+                if not polys:
+                    continue
+                layer = Image.new("L", (PW, PH))
+                md = ImageDraw.Draw(layer)
+                for xy in polys:
+                    md.polygon(xy, fill=int(255 * a))
+                masks[f] = ImageChops.lighter(masks[f], layer) if f in masks else layer
+        for f, mask in masks.items():
+            fill, gcol = S.FACTIONS[f]
+            tint = mask.point(lambda v_: int(v_ * 0.28))
+            img = Image.composite(Image.new("RGB", (PW, PH), fill), img, tint)
+            lines = ImageChops.multiply(mask, self.stripes).point(lambda v_: int(v_ * 0.55))
+            img = Image.composite(Image.new("RGB", (PW, PH), gcol), img, lines)
+            edge = mask.filter(ImageFilter.FIND_EDGES).point(lambda v_: int(min(255, v_ * 2) * 0.8))
+            img = Image.composite(Image.new("RGB", (PW, PH), gcol), img, edge)
         return img
 
     # ------------------------------------------------------------ map overlays
@@ -606,8 +693,9 @@ class Renderer:
         pts = bezier(A, B, bend, 64, 1.0)
         upto = int(64 * p)
         alpha = 220 * (1 - ease((dt - travel - 2.0) / 1.0))
+        trail = (255, 190, 110) if kind == "kamikaze" else (235, 235, 235)
         for k in range(0, upto, 2):
-            d.line((pts[k], pts[k + 1]), fill=rgba((235, 235, 235), alpha * 0.8), width=2)
+            d.line((pts[k], pts[k + 1]), fill=rgba(trail, alpha * 0.8), width=2 if Z == 1 else 3)
         if dt < travel:
             x, y = pts[upto]
             nx, ny = pts[min(upto + 1, 64)]
@@ -616,12 +704,26 @@ class Renderer:
                 d.ellipse((x - 6, y - 6, x + 6, y + 6), fill=rgba((255, 220, 150), 255))
                 d.ellipse((x - 14, y - 14, x + 14, y + 14), outline=rgba((255, 150, 60), 120), width=3)
             else:
-                s = 13
+                s = 13 * Z
                 shape = [(s * 1.4, 0), (-s, s * 0.9), (-s * 0.5, 0), (-s, -s * 0.9)]
                 d.polygon([(x + px * math.cos(ang) - py * math.sin(ang), y + px * math.sin(ang) + py * math.cos(ang))
-                           for px, py in shape], fill=rgba((240, 240, 240), 255))
-        elif kind == "missile":
+                           for px, py in shape], fill=rgba(trail if kind == "kamikaze" else (240, 240, 240), 255))
+        elif kind in ("missile", "kamikaze"):
             self.draw_pulse(d, B, dt - travel)
+
+    def draw_nuke(self, d, xy, dt):
+        if dt < 0 or dt > 5.0:
+            return
+        x, y = xy
+        fade = 1 - ease((dt - 3.5) / 1.5)
+        for k in range(4):
+            r = 30 + (dt * 1.1 + k * 0.22) * 260
+            ring_a = 230 * fade * max(0.0, 1 - (dt * 1.1 + k * 0.22) / 1.6)
+            if ring_a > 0:
+                d.ellipse((x - r, y - r, x + r, y + r), outline=rgba((255, 236, 200), ring_a), width=4)
+        core = 140 * (1 - 0.5 * ease(dt / 2.0))
+        for rr, aa in ((core * 1.8, 50), (core * 1.2, 90), (core * 0.7, 170), (core * 0.35, 255)):
+            d.ellipse((x - rr, y - rr, x + rr, y + rr), fill=rgba((255, 214, 150), aa * fade))
 
     def draw_pulse(self, d, xy, dt, color=(255, 160, 60)):
         if dt < 0 or dt > 3.0:
@@ -652,6 +754,13 @@ class Renderer:
             d.line((x0 + 3, y0 + bh - 3, x0 + bw - 3, y0 + 3), fill=ic, width=2)
         elif kind == "armor":
             d.rounded_rectangle((x0 + 10, y0 + 8, x0 + bw - 10, y0 + bh - 8), 9, outline=ic, width=2)
+        elif kind == "naval":
+            d.polygon([(x0 + 8, y0 + 17), (x0 + bw - 8, y0 + 17), (x0 + bw - 14, y0 + 26), (x0 + 14, y0 + 26)], fill=ic)
+            d.rectangle((x - 6, y0 + 9, x + 6, y0 + 17), fill=ic)
+            d.line((x, y0 + 4, x, y0 + 10), fill=ic, width=2)
+        elif kind == "air":
+            d.ellipse((x0 + 10, y0 + 10, x - 1, y0 + bh - 10), outline=ic, width=2)
+            d.ellipse((x + 1, y0 + 10, x0 + bw - 10, y0 + bh - 10), outline=ic, width=2)
         else:
             d.polygon([(x, y0 + 5), (x + 9, y0 + 18), (x + 4, y0 + 18), (x + 4, y0 + bh - 5),
                        (x - 4, y0 + bh - 5), (x - 4, y0 + 18), (x - 9, y0 + 18)], fill=ic)
@@ -667,19 +776,19 @@ class Renderer:
         d.text((x0 + 9, ly + 12), name, font=f, fill=rgba((240, 240, 240), a), anchor="lm")
 
     def draw_cities(self, d, v, sh, local, alpha):
-        span = W / v.s
+        span = UW / v.s
         max_rank = 0 if span > 250 else 1 if span > 150 else 2 if span > 90 else 3 if span > 45 else \
             5 if span > 15 else 7 if span > 4 else 10
-        taken = [v.ll(lab[1], lab[2]) for lab in sh.get("labels", [])]
-        taken += [v.ll(*u[3]) for u in sh.get("units", [])]
+        taken = [ui(v.ll(lab[1], lab[2])) for lab in sh.get("labels", [])]
+        taken += [ui(v.ll(*u[3])) for u in sh.get("units", [])]
         f = font("sans", 15 if span > 45 else 16)
         a = 255 * alpha * (0.85 if not sh.get("tactical") else 1.0)
         placed = 0
         for c in self.geo["cities"]:
             if c["rank"] > max_rank:
                 break
-            x, y = v.pt(c["lon"], c["my"])
-            if not (60 < x < W - 160 and 150 < y < H - 120):
+            x, y = ui(v.pt(c["lon"], c["my"]))
+            if not (60 < x < UW - 160 and 150 < y < UH - 120):
                 continue
             if any(abs(x - tx) < 120 and abs(y - ty) < 40 for tx, ty in taken):
                 continue
@@ -687,13 +796,13 @@ class Renderer:
             d.rectangle((x - 2.5, y - 2.5, x + 2.5, y + 2.5), fill=rgba((175, 172, 165), a))
             d.text((x + 8, y), c["name"], font=f, fill=rgba((150, 150, 148), a), anchor="lm")
             placed += 1
-            if placed >= 45:
+            if placed >= getattr(S, "CITY_LIMIT", 45):
                 break
 
     def draw_label(self, d, v, label, alpha):
         name, lon, lat, *rest = label
         kind = rest[0] if rest else "name"
-        x, y = v.ll(lon, lat)
+        x, y = ui(v.ll(lon, lat))
         a = 255 * alpha
         if kind == "city":
             d.ellipse((x - 9, y - 9, x + 9, y + 9), outline=rgba(CREAM, a * 0.7), width=2)
@@ -712,7 +821,7 @@ class Renderer:
     def draw_hud(self, d, v, i, sh, local, alpha):
         a = 255 * alpha
         L = 28
-        for (x, y, sx, sy) in ((22, 22, 1, 1), (W - 22, 22, -1, 1), (22, H - 22, 1, -1), (W - 22, H - 22, -1, -1)):
+        for (x, y, sx, sy) in ((22, 22, 1, 1), (UW - 22, 22, -1, 1), (22, UH - 22, 1, -1), (UW - 22, UH - 22, -1, -1)):
             d.line((x, y, x + L * sx, y), fill=rgba(GRAY, a * 0.7), width=2)
             d.line((x, y, x, y + L * sy), fill=rgba(GRAY, a * 0.7), width=2)
 
@@ -732,30 +841,29 @@ class Renderer:
                 cur, since = s, local - frac * sh["dur"]
         changed = not (prev and prev.get("date") and prev["date"][-1][1] == cur and since == local)
         kd = ease(since / 0.45) if changed else 1.0
-        year = int(cur[:4]) if cur[:4].isdigit() else 1991
-        d.text((W - 52, 40), "U N I O N   Y E A R", font=font("sans_m", 13), fill=rgba(GRAY, a), anchor="ra")
-        text(d, (W - 50, 58 - 10 * (1 - kd)), cur, font("serif", 44), rgba(CREAM, a * kd), "ra")
-        d.text((W - 52, 116), f"联盟第 {year - 1990} 年", font=font("sans", 15), fill=rgba(GRAY, a), anchor="ra")
+        d.text((UW - 52, 40), S.HUD_TAG, font=font("sans_m", 13), fill=rgba(GRAY, a), anchor="ra")
+        text(d, (UW - 50, 58 - 10 * (1 - kd)), cur, font("serif", 44), rgba(CREAM, a * kd), "ra")
+        d.text((UW - 52, 116), S.date_note(cur), font=font("sans", 15), fill=rgba(GRAY, a), anchor="ra")
 
         if sh.get("tactical"):
             name, detail = sh["tactical"]
             ta = a * ease((local - 0.8) / 0.5)
-            d.text((W - 52, 160), "战术图  ·  TACTICAL", font=font("sans_m", 14), fill=rgba(RED_TAG, ta), anchor="ra")
-            text(d, (W - 50, 180), name, font("serif", 36), rgba(CREAM, ta), "ra")
-            d.text((W - 52, 230), detail, font=font("sans", 15), fill=rgba(GRAY, ta), anchor="ra")
+            d.text((UW - 52, 160), "战术图  ·  TACTICAL", font=font("sans_m", 14), fill=rgba(RED_TAG, ta), anchor="ra")
+            text(d, (UW - 50, 180), name, font("serif", 36), rgba(CREAM, ta), "ra")
+            d.text((UW - 52, 230), detail, font=font("sans", 15), fill=rgba(GRAY, ta), anchor="ra")
 
         # scale bar + coordinates
         km_per_px = 111.32 * math.cos(math.radians(v.lat_center())) / v.s
         nice = min((1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000), key=lambda n: abs(n / km_per_px - 140))
-        px = nice / km_per_px
-        x1, y = W - 56, H - 64
+        px = nice / km_per_px / Z
+        x1, y = UW - 56, UH - 64
         d.line((x1 - px, y, x1, y), fill=rgba(GRAY, a), width=2)
         for xx in (x1 - px, x1):
             d.line((xx, y - 6, xx, y + 6), fill=rgba(GRAY, a), width=2)
         d.text((x1, y - 10), f"{nice} km", font=font("sans", 14), fill=rgba(GRAY, a), anchor="rb")
         lat = v.lat_center()
         lon = (v.cx + 180) % 360 - 180
-        d.text((x1, y + 12), f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'}   {abs(lon):.2f}°{'E' if lon >= 0 else 'W'}",
+        d.text((x1, y + 12), f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'}   {abs(lon):.2f}°{'E' if lon >= 0 else 'UW'}",
                font=font("sans", 13), fill=rgba(GRAY, a * 0.8), anchor="ra")
 
     def draw_territory(self, d, T, alpha):
@@ -790,14 +898,18 @@ class Renderer:
             end = subs[k + 1][0] * sh["dur"] if k + 1 < len(subs) else sh["dur"]
             al = window(local, start, end - start - 0.05, 0.25, 0.25)
             if al > 0:
-                f = font("sans_m", 28)
+                f = font("sans_m", getattr(S, "SUB_SIZE", 28))
                 tw = f.getlength(s)
-                y = H - 72
+                y = UH - 72 if Z == 1 else UH - 62
                 for g in range(6):
                     pad = 70 - g * 10
-                    d.rectangle((W / 2 - tw / 2 - pad, y - 24, W / 2 + tw / 2 + pad, y + 24),
+                    d.rectangle((UW / 2 - tw / 2 - pad, y - 24, UW / 2 + tw / 2 + pad, y + 24),
                                 fill=(0, 0, 0, int(28 * al)))
-                text(d, (W / 2, y), s, f, rgba((238, 238, 238), 255 * al), "mm")
+                if Z == 1:
+                    text(d, (UW / 2, y), s, f, rgba((238, 238, 238), 255 * al), "mm")
+                else:
+                    d.text((UW / 2, y), s, font=f, fill=rgba((248, 246, 240), 255 * al), anchor="mm",
+                           stroke=2.2, stroke_fill=(0, 0, 0, int(230 * al)))
 
     # ------------------------------------------------------------ panels
     def draw_panel(self, d, sh, local):
@@ -836,7 +948,7 @@ class Renderer:
             return
         a = 255 * al
         w = 450
-        x0 = W - 50 - w + 40 * (1 - ease((local - start) / 0.35))
+        x0 = UW - 50 - w + 40 * (1 - ease((local - start) / 0.35))
         y0 = 260
         f_body = font("sans", 17)
         lines = wrap(e["body"], f_body, w - 40)
@@ -860,9 +972,10 @@ class Renderer:
 
     def draw_portrait(self, ov, x0, y0, w, h, faction, a):
         fill, gcol = S.FACTIONS[faction]
-        y = np.linspace(0, 1, h * K)[:, None, None]
+        ph_, pw_ = int(round(h * UK)), int(round(w * UK))
+        y = np.linspace(0, 1, ph_)[:, None, None]
         base = np.array(mixc(fill, (0, 0, 0), 0.55)) * (1 - y) + np.array([8, 8, 10]) * y
-        img = Image.fromarray(np.broadcast_to(base, (h * K, w * K, 3)).astype(np.uint8)).convert("RGBA")
+        img = Image.fromarray(np.broadcast_to(base, (ph_, pw_, 3)).astype(np.uint8)).convert("RGBA")
         d = D(img)
         cx = w / 2
         rim = rgba(mixc(gcol, (255, 255, 255), 0.2), 140)
@@ -884,7 +997,7 @@ class Renderer:
         a = 255 * al
         name, role, faction = S.CHARACTERS[m["who"]]
         left = m.get("side") == "left"
-        px, py, pw, ph = (50 if left else W - 50 - 220), 600, 220, 270
+        px, py, pw, ph = (50 if left else UW - 50 - 220), UH - 480, 220, 270
         self.draw_portrait(ov, px, py, pw, ph, faction, a)
         text(d, (px, py + ph + 12), name, font("serif", 22), rgba(CREAM, a))
         d.text((px, py + ph + 44), role, font=font("sans", 14), fill=rgba(S.FACTIONS[faction][1], a))
@@ -930,13 +1043,13 @@ class Renderer:
         img = img.rotate(5, resample=Image.BICUBIC, expand=True)
         img = img.resize((int(img.width * scale), int(img.height * scale)), Image.BICUBIC)
         img.putalpha(ImageChops.multiply(img.getchannel("A"), Image.new("L", img.size, int(255 * al))))
-        paste(ov, img, (W / 2 - img.width / K / 2, H / 2 - 60 - img.height / K / 2))
+        paste(ov, img, (UW / 2 - img.width / UK / 2, UH / 2 - 60 - img.height / UK / 2))
 
     def draw_glow_title(self, ov, s, f, center, al, glow_color=(255, 235, 210), spread=14):
         tw, th = int(f.getlength(s)) + 120, int(f.size * 1.6)
         mask = new("L", (tw, th))
         D(mask).text((tw / 2, th / 2), s, font=f, anchor="mm", fill=255)
-        glow = mask.filter(ImageFilter.GaussianBlur(spread * K))
+        glow = mask.filter(ImageFilter.GaussianBlur(spread * UK))
         layer = new("RGBA", (tw, th), glow_color + (0,))
         layer.putalpha(glow.point(lambda v: int(v * 0.55 * al)))
         x, y = center[0] - tw / 2, center[1] - th / 2
@@ -951,23 +1064,23 @@ class Renderer:
         def at(t, d_=0.6):
             return ease((local - t) / d_) * out
 
-        cy = H / 2 - 40
-        d.text((W / 2, cy - 150), spaced("HEARTS OF IRON IV") + "  ·  国策路线推演", font=font("sans_m", 17),
+        cy = UH / 2 - 40
+        d.text((UW / 2, cy - 150), spaced("HEARTS OF IRON IV") + "  ·  国策路线推演", font=font("sans_m", 17),
                fill=rgba((190, 190, 190), 255 * at(0.5)), anchor="mm")
-        text(d, (W / 2, cy - 82), S.TITLE_SMALL, font("serif", 46), rgba(CREAM, 255 * at(1.0)), "mm")
+        text(d, (UW / 2, cy - 82), S.TITLE_SMALL, font("serif", 46), rgba(CREAM, 255 * at(1.0)), "mm")
         k = at(1.4, 0.8)
         if k > 0:
-            self.draw_glow_title(ov, S.TITLE_BIG, font("serif", int(150 * lerp(1.06, 1.0, k))), (W / 2, cy + 30), k)
+            self.draw_glow_title(ov, S.TITLE_BIG, font("serif", int(150 * lerp(1.06, 1.0, k))), (UW / 2, cy + 30), k)
         lk = ease((local - 2.0) / 0.9) * out
         if lk > 0:
             half = 440 * lk
-            d.line((W / 2 - half, cy + 130, W / 2 - 120 * lk, cy + 130), fill=rgba((170, 40, 44), 255 * out), width=3)
-            d.line((W / 2 - 120 * lk, cy + 130, W / 2 + 120 * lk, cy + 130), fill=rgba((60, 110, 220), 255 * out),
+            d.line((UW / 2 - half, cy + 130, UW / 2 - 120 * lk, cy + 130), fill=rgba((170, 40, 44), 255 * out), width=3)
+            d.line((UW / 2 - 120 * lk, cy + 130, UW / 2 + 120 * lk, cy + 130), fill=rgba((60, 110, 220), 255 * out),
                    width=3)
-            d.line((W / 2 + 120 * lk, cy + 130, W / 2 + half, cy + 130), fill=rgba((170, 40, 44), 255 * out), width=3)
-        d.text((W / 2, cy + 178), S.TITLE_SUB, font=font("sans_m", 26), fill=rgba((225, 225, 225), 255 * at(2.6)),
+            d.line((UW / 2 + 120 * lk, cy + 130, UW / 2 + half, cy + 130), fill=rgba((170, 40, 44), 255 * out), width=3)
+        d.text((UW / 2, cy + 178), S.TITLE_SUB, font=font("sans_m", 26), fill=rgba((225, 225, 225), 255 * at(2.6)),
                anchor="mm")
-        d.text((W / 2, cy + 236), S.TITLE_FOOT, font=font("sans", 16), fill=rgba(GRAY, 255 * at(3.2)), anchor="mm")
+        d.text((UW / 2, cy + 236), S.TITLE_FOOT, font=font("sans", 16), fill=rgba(GRAY, 255 * at(3.2)), anchor="mm")
 
     def draw_center(self, d, ov, sh, local):
         c = sh["center"]
@@ -976,31 +1089,44 @@ class Renderer:
         if k <= 0:
             return
         size = int(120 * (1 + 0.04 * clamp((local - start) / sh["dur"])))
-        self.draw_glow_title(ov, c["text"], font("serif", size), (W / 2, H / 2 - 30), k)
-        d.text((W / 2, H / 2 + 60), spaced(c["en"]), font=font("sans_m", 18), fill=rgba((210, 205, 195), 255 * k),
+        self.draw_glow_title(ov, c["text"], font("serif", size), (UW / 2, UH / 2 - 30), k)
+        d.text((UW / 2, UH / 2 + 60), spaced(c["en"]), font=font("sans_m", 18), fill=rgba((210, 205, 195), 255 * k),
                anchor="mm")
 
     def draw_flag(self, d, x, y, faction, a):
         w, h = 48, 30
-        if faction == "NATO":
+        style = S.FLAGS.get(faction, "su")
+        if style.startswith("badge:"):
+            label = style.split(":", 1)[1]
+            f = font("sans_m", 15)
+            bw = f.getlength(label) + 20
+            d.rectangle((x, y, x + bw, y + h), fill=rgba(S.FACTIONS[faction][0], a), outline=rgba((220, 220, 220), a * 0.6))
+            d.text((x + bw / 2, y + h / 2), label, font=f, fill=rgba((245, 240, 230), a), anchor="mm")
+            return
+        if style == "jp":
+            d.rectangle((x, y, x + w, y + h), fill=rgba((240, 238, 232), a))
+            d.ellipse((x + w / 2 - 9, y + h / 2 - 9, x + w / 2 + 9, y + h / 2 + 9), fill=rgba((188, 30, 40), a))
+            d.rectangle((x, y, x + w, y + h), outline=rgba((200, 200, 200), a * 0.6))
+            return
+        if style == "us":
             for k in range(7):
                 d.rectangle((x, y + k * h / 7, x + w, y + (k + 0.5) * h / 7), fill=rgba((178, 34, 52), a))
                 d.rectangle((x, y + (k + 0.5) * h / 7, x + w, y + (k + 1) * h / 7), fill=rgba((240, 240, 240), a))
             d.rectangle((x, y, x + w * 0.42, y + h * 0.54), fill=rgba((40, 58, 120), a))
-        elif faction == "UNREST":
+        elif style == "ua":
             d.rectangle((x, y, x + w, y + h * 0.7), fill=rgba((190, 30, 36), a))
             d.rectangle((x, y + h * 0.7, x + w, y + h), fill=rgba((40, 110, 200), a))
         else:
             d.rectangle((x, y, x + w, y + h), fill=rgba((190, 30, 36), a))
-        if faction in ("SU", "UNREST"):
+        if style in ("su", "ua"):
             d.text((x + 11, y + 9), "☭", font=sym_font(14), fill=rgba((240, 200, 70), a), anchor="mm")
         d.rectangle((x, y, x + w, y + h), outline=rgba((200, 200, 200), a * 0.6))
 
     def draw_fates(self, d, sh, local):
         out = 1 - ease((local - (sh["dur"] - 0.9)) / 0.8)
         a0 = 255 * ease(local / 0.8) * out
-        d.text((122, 190), "尾声  ·  EPILOGUE", font=font("sans_m", 15), fill=rgba(RED_TAG, a0))
-        text(d, (120, 214), sh["question"], font("serif", 36), rgba(CREAM, a0))
+        d.text((122 if Z == 1 else 62, 190), "尾声  ·  EPILOGUE", font=font("sans_m", 15), fill=rgba(RED_TAG, a0))
+        text(d, (120 if Z == 1 else 60, 214), sh["question"], font("serif", 36), rgba(CREAM, a0))
         f_body = font("sans", 18)
         for k, (who, body) in enumerate(sh["fates"]):
             name, role, faction = S.CHARACTERS[who]
@@ -1008,23 +1134,25 @@ class Renderer:
             if ka <= 0:
                 continue
             a = 255 * ka
-            x, y = 120 + k * 430 + 20 * (1 - ka), 330
+            colw = 430 if Z == 1 else (UW - 120) / 4
+            x0 = 120 if Z == 1 else 60
+            x, y = x0 + k * colw + 20 * (1 - ka), 330 if Z == 1 else 300
             gcol = S.FACTIONS[faction][1]
             d.rectangle((x, y, x + 3, y + 330), fill=rgba(gcol, a))
             self.draw_flag(d, x + 22, y + 4, faction, a)
             text(d, (x + 22, y + 50), name, font("serif", 30), rgba(CREAM, a))
             d.text((x + 22, y + 98), role, font=font("sans_m", 15), fill=rgba(gcol, a))
             yy = y + 136
-            for ln in wrap(body, f_body, 350):
+            for ln in wrap(body, f_body, colw - 80 if Z == 1 else colw - 50):
                 d.text((x + 22, yy), ln, font=f_body, fill=rgba((200, 200, 200), a))
                 yy += 31
 
     def draw_end(self, d, sh, local):
         l1, l2 = sh["lines"]
-        text(d, (W / 2, H / 2 - 70), l1, font("serif", 40), rgba(CREAM, 255 * ease((local - 0.8) / 1.0)), "mm")
-        d.text((W / 2, H / 2), l2, font=font("serif_r", 26), fill=rgba((200, 196, 188), 255 * ease((local - 3.0) / 1.0)),
+        text(d, (UW / 2, UH / 2 - 70), l1, font("serif", 40), rgba(CREAM, 255 * ease((local - 0.8) / 1.0)), "mm")
+        d.text((UW / 2, UH / 2), l2, font=font("serif_r", 26), fill=rgba((200, 196, 188), 255 * ease((local - 3.0) / 1.0)),
                anchor="mm")
-        d.text((W / 2, H / 2 + 110), sh["foot"], font=font("sans", 15),
+        d.text((UW / 2, UH / 2 + 110), sh["foot"], font=font("sans", 15),
                fill=rgba(GRAY, 255 * ease((local - 5.0) / 1.0)), anchor="mm")
 
     # ------------------------------------------------------------ frame
@@ -1046,26 +1174,29 @@ class Renderer:
         if kind == "end":
             dim = lerp(0.3, 0.14, ease(local / 1.0))
         if dim is not None and dim < 1.0:
-            img = Image.blend(new("RGB", (W, H), (6, 7, 10)), img, dim)
+            img = Image.blend(new("RGB", (W, H), (6, 7, 10), k=K), img, dim)
 
         img = ImageChops.multiply(img, self.shade)
         img = ImageChops.add(img, self.grain[n % 6], 1.0, -6)
 
-        ov = new("RGBA", (W, H))
+        ov = new("RGBA", (W, H), k=K)
         d = D(ov)
+        dm = D(ov, K)
         if kind in ("map", "fates", "title"):
             self.draw_cities(d, v, sh, local, 1.0 if kind == "map" else 0.35)
         if kind == "map":
             for a, b, faction, frac in sh.get("arrows", []):
                 dt = local - frac * sh["dur"]
                 if dt > 0:
-                    self.draw_arrow(d, v, a, b, faction, ease(dt / 1.3))
+                    self.draw_arrow(dm, v, a, b, faction, ease(dt / 1.3))
             for a, b, akind, frac in sh.get("arcs", []):
                 dt = local - frac * sh["dur"]
                 if dt > 0:
-                    self.draw_arc(d, v, a, b, akind, dt)
+                    self.draw_arc(dm, v, a, b, akind, dt)
             for xy, frac in sh.get("pulses", []):
-                self.draw_pulse(d, v.ll(*xy), local - frac * sh["dur"])
+                self.draw_pulse(dm, v.ll(*xy), local - frac * sh["dur"])
+            for xy, frac in sh.get("nukes", []):
+                self.draw_nuke(dm, v.ll(*xy), local - frac * sh["dur"])
             for k, label in enumerate(sh.get("labels", [])):
                 al = ease((local - 0.9 - 0.25 * k) / 0.4) * (1 - ease((local - sh["dur"] + 0.4) / 0.35))
                 if al > 0:
@@ -1073,7 +1204,7 @@ class Renderer:
             for faction, code, name, xy, ukind, frac in sh.get("units", []):
                 al = ease((local - frac * sh["dur"]) / 0.35) * (1 - ease((local - sh["dur"] + 0.4) / 0.35))
                 if al > 0:
-                    self.draw_unit(d, v.ll(*xy), faction, code, name, ukind, al)
+                    self.draw_unit(d, ui(v.ll(*xy)), faction, code, name, ukind, al)
 
         if kind in ("map", "fates"):
             hud_a = ease(local / 0.8) if prev_kind == "title" else 1.0
@@ -1082,7 +1213,7 @@ class Renderer:
             terr_a = ease(local / 0.8) if prev_kind == "title" else 1.0
             if sh.get("no_territory"):
                 terr_a *= 1 - ease(local / 0.6) if not tl.shots[i - 1].get("no_territory") else 0.0
-            if terr_a > 0:
+            if terr_a > 0 and S.TERRITORY:
                 self.draw_territory(d, T, terr_a)
             if "panel" in sh:
                 self.draw_panel(d, sh, local)
@@ -1105,9 +1236,13 @@ class Renderer:
         img = img.convert("RGBA")
         img.alpha_composite(ov)
         img = img.convert("RGB")
+        for xy, frac in (sh.get("nukes", []) if kind == "map" else []):
+            dt = local - frac * sh["dur"]
+            if 0 <= dt < 1.2:
+                img = Image.blend(img, new("RGB", (W, H), (255, 246, 228), k=K), 0.85 * (1 - ease(dt / 1.2)))
         fade = min(1.0, T / 1.0, (tl.total - T) / 2.0)
         if fade < 1.0:
-            img = Image.blend(new("RGB", (W, H)), img, max(0.0, fade))
+            img = Image.blend(new("RGB", (W, H), k=K), img, max(0.0, fade))
         return img
 
 
@@ -1136,9 +1271,10 @@ def _work(n):
 
 
 def main():
-    global _R
-    ap = argparse.ArgumentParser(description="Render 《假如苏联没有解体》")
-    ap.add_argument("--out", default=str(BUILD / "jiaru_sulian_meiyou_jieti.mp4"))
+    global _R, S, FILM, K, Z, UK, UW, UH
+    ap = argparse.ArgumentParser(description="Render an alternate-history map video")
+    ap.add_argument("--film", choices=sorted(FILMS), default="ussr")
+    ap.add_argument("--out")
     ap.add_argument("--bgm", help="optional music file to use instead of the synthesized score")
     ap.add_argument("--preview", type=float, nargs="*", help="render still PNGs at these seconds and exit")
     ap.add_argument("--no-sfx", action="store_true", help="don't add synthesized sound effects (e.g. when --bgm already has them)")
@@ -1146,21 +1282,27 @@ def main():
     ap.add_argument("--crf", type=int, default=21)
     ap.add_argument("--scale", type=int, default=1, help="2 renders 3840x2160 (4K)")
     args = ap.parse_args()
-    global K
+    FILM = args.film
+    S = importlib.import_module(FILMS[FILM])
     K = args.scale
+    Z = getattr(S, "UI_ZOOM", 1.0)
+    UK = K * Z
+    UW, UH = W / Z, H / Z
+    args.out = args.out or str(BUILD / (OUTPUTS[FILM] + ("_4k" if K == 2 else "") + ".mp4"))
     BUILD.mkdir(exist_ok=True)
     if not (FONTS / "NotoSerifSC-Bold.otf").exists():
         sys.exit("fonts missing: run scripts/fetch_fonts.sh first")
 
     tl = Timeline()
-    export_chapters(tl, ROOT / "web" / "src" / "chapters.json")
+    if FILM == "ussr":
+        export_chapters(tl, ROOT / "web" / "src" / "chapters.json")
     _R = Renderer(tl)
     print(f"total {tl.total:.1f}s, {len(tl.shots)} shots", file=sys.stderr)
 
     if args.preview is not None:
         times = args.preview or [s["start"] + s["dur"] * 0.55 for s in tl.shots]
         for t in times:
-            p = BUILD / f"preview_{t:06.2f}.png"
+            p = BUILD / f"preview_{FILM}_{t:06.2f}.png"
             _R.frame(int(t * FPS)).save(p)
             print(p)
         return
