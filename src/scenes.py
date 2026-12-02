@@ -309,7 +309,7 @@ def normalize(shots):
             if key in sh:
                 n[key] = [(p, f(x)) for p, x in sh[key]]
         if "units" in sh:
-            n["units"] = [(*u[:5], f(u[5])) for u in sh["units"]]
+            n["units"] = [(*u[:5], f(u[5]), u[6] if len(u) > 6 else {}) for u in sh["units"]]
         for key in ("stamp", "monologue", "center"):
             if key in sh:
                 n[key] = dict(sh[key], at=f(sh[key]["at"]))

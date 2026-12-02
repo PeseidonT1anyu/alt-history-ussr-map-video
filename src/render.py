@@ -288,7 +288,7 @@ class Timeline:
             for _, frac in sh.get("pulses", []):
                 cues.append((at(frac), "rumble"))
             for u in sh.get("units", []):
-                cues.append((at(u[-1]), "click"))
+                cues.append((at(u[5]), "click"))
             if "panel" in sh:
                 cues.append((at(sh["panel"]["at"]), "blip"))
                 cues.append((at(sh["panel"]["pick_at"]), "click"))
@@ -417,6 +417,35 @@ class View:
         return math.degrees(2 * math.atan(math.exp(math.radians(self.cy))) - math.pi / 2)
 
 
+def path_pos(xy, T):
+    """A static (lon, lat) or keyframes [(t, (lon, lat)), ...] eased between keys."""
+    if isinstance(xy[0], (int, float)):
+        return xy
+    if T <= xy[0][0]:
+        return xy[0][1]
+    for (t0, a), (t1, b) in zip(xy, xy[1:]):
+        if T < t1:
+            k = ease_io3((T - t0) / max(1e-6, t1 - t0))
+            return lerp(a[0], b[0], k), lerp(a[1], b[1], k)
+    return xy[-1][1]
+
+
+def keyval(keys, T, default=1.0):
+    if not keys:
+        return default
+    if T <= keys[0][0]:
+        return keys[0][1]
+    for (t0, a), (t1, b) in zip(keys, keys[1:]):
+        if T < t1:
+            return lerp(a, b, (T - t0) / max(1e-6, t1 - t0))
+    return keys[-1][1]
+
+
+def rnd(*k):
+    v = sum(x * (12.9898 + 78.233 * i) for i, x in enumerate(k))
+    return (math.sin(v) * 43758.5453) % 1.0
+
+
 def bezier(a, b, bend, n=48, p=1.0):
     (x0, y0), (x1, y1) = a, b
     dx, dy = x1 - x0, y1 - y0
@@ -454,6 +483,9 @@ class Renderer:
         self.shade = make_shade()
         self.grain = [make_grain(k) for k in range(6)]
         self.art = {k: make_art(k) for k in ("hall", "bank", "pipe")}
+        self.fleet_labels = []
+        if hasattr(S, "PLAN"):
+            self._build_plan(S.PLAN)
         self.outlines = {}
         for lod, countries in self.lods.items():
             tol = geo.LODS[lod]
@@ -466,6 +498,50 @@ class Renderer:
                     entry[f] = cache[isos]
                 events.append((at, entry))
             self.outlines[lod] = events
+
+    def _build_plan(self, plan):
+        from shapely.geometry import Polygon, box
+        from shapely.ops import unary_union
+        land = unary_union([Polygon(r) for r in plan["grounds"]])
+        moat = land.buffer(plan.get("moat", 0.0007), join_style=2).difference(land)
+        for r in plan.get("extra_water", []):
+            moat = moat.union(Polygon(r))
+        polys = list(moat.geoms) if hasattr(moat, "geoms") else [moat]
+        self.plan_water = [list(g.exterior.coords) for g in polys if not g.is_empty]
+        keep_out = unary_union([land.buffer(plan.get("moat", 0.0007) + 0.0003)] +
+                               [Polygon(r) for r in plan["parks"]] + [Polygon(r) for r in plan.get("extra_water", [])])
+        x0, y0, x1, y1 = plan["extent"]
+        blocks = []
+        lat = y0
+        j = 0
+        while lat < y1:
+            dy = 0.0011 + 0.0007 * rnd(j, 1)
+            lon = x0 + 0.0006 * rnd(j, 2)
+            i = 0
+            while lon < x1:
+                dx = 0.0012 + 0.0010 * rnd(i, j, 3)
+                b = box(lon + 0.00012, lat + 0.0001, lon + dx - 0.00012, lat + dy - 0.0001)
+                g = b.difference(keep_out)
+                for part in (g.geoms if hasattr(g, "geoms") else [g]):
+                    if not part.is_empty and part.area > 2e-8 and part.geom_type == "Polygon":
+                        blocks.append(list(part.exterior.coords))
+                lon += dx
+                i += 1
+            lat += dy
+            j += 1
+        self.plan_blocks = blocks
+        trees = []
+        gx0, gy0, gx1, gy1 = land.bounds
+        from shapely.geometry import Point
+        k = 0
+        while len(trees) < 4200 and k < 60000:
+            lon = gx0 + (gx1 - gx0) * rnd(k, 21)
+            la = gy0 + (gy1 - gy0) * rnd(k, 22)
+            k += 1
+            if land.contains(Point(lon, la)) and not any(
+                    Polygon(r).buffer(0.00008).contains(Point(lon, la)) for _, r, _ in plan["buildings"]):
+                trees.append((lon, la, rnd(k, 23)))
+        self.plan_trees = trees
 
     def faction_color(self, iso, T):
         p, q, k = self.tl.faction_mix(iso, T)
@@ -737,15 +813,19 @@ class Renderer:
         for r, a in ((26, 50), (14, 120), (6, 255)):
             d.ellipse((x - r, y - r, x + r, y + r), fill=rgba(mixc(color, (255, 255, 230), 0.4), a * fade))
 
-    def draw_unit(self, d, xy, faction, code, name, kind, alpha):
+    def draw_unit(self, d, xy, faction, code, name, kind, alpha, hp=None, rank="XX"):
         fill, gcol = S.FACTIONS[faction]
         gcol = gcol or (200, 200, 200)
         x, y = xy[0], xy[1] - 10 * (1 - alpha)
         a = 255 * alpha
         bw, bh = 54, 34
         x0, y0 = x - bw / 2, y - bh / 2
-        d.text((x0 + 2, y0 - 16), "XX", font=font("sans_m", 12), fill=rgba(CREAM, a))
-        d.rectangle((x0 + 3, y0 + 4, x0 + bw + 47, y0 + bh + 4), fill=rgba((0, 0, 0), a * 0.45))
+        d.text((x0 + 2, y0 - 16), rank, font=font("sans_m", 12), fill=rgba(CREAM, a))
+        d.rectangle((x0 + 3, y0 + 4, x0 + bw + 47, y0 + bh + 10), fill=rgba((0, 0, 0), a * 0.45))
+        if hp is not None:
+            d.rectangle((x0, y0 + bh + 1, x0 + bw + 44, y0 + bh + 7), fill=rgba((10, 10, 10), a * 0.9))
+            col = mixc((220, 60, 50), (120, 210, 90), clamp((hp - 0.2) / 0.6))
+            d.rectangle((x0 + 1, y0 + bh + 2, x0 + 1 + (bw + 42) * clamp(hp), y0 + bh + 6), fill=rgba(col, a))
         d.rectangle((x0, y0, x0 + bw, y0 + bh), fill=rgba(mixc(fill, (255, 255, 255), 0.15), a * 0.95),
                     outline=rgba((235, 235, 235), a), width=2)
         ic = rgba((240, 240, 240), a)
@@ -767,20 +847,277 @@ class Renderer:
         cx0 = x0 + bw + 4
         d.rectangle((cx0, y0, cx0 + 40, y0 + bh), fill=rgba(mixc(fill, (0, 0, 0), 0.2), a * 0.95),
                     outline=rgba((235, 235, 235), a * 0.8), width=1)
-        d.text((cx0 + 20, y + 1), code, font=font("sans_m", 17), fill=rgba((255, 255, 255), a), anchor="mm")
+        d.text((cx0 + 20, y + 1), code, font=font("sans_m", 17 if len(code) < 4 else 13),
+               fill=rgba((255, 255, 255), a), anchor="mm")
+        if not name:
+            return
         f = font("sans_m", 16)
         tw = f.getlength(name)
-        ly = y0 + bh + 6
+        ly = y0 + bh + 10
         d.rectangle((x0, ly, x0 + tw + 16, ly + 24), fill=rgba((8, 10, 14), a * 0.8))
         d.rectangle((x0, ly, x0 + 3, ly + 24), fill=rgba(gcol, a))
         d.text((x0 + 9, ly + 12), name, font=f, fill=rgba((240, 240, 240), a), anchor="lm")
 
+    def draw_route(self, d, pts, faction, alpha):
+        gcol = S.FACTIONS[faction][1] or (220, 220, 220)
+        if len(pts) < 2 or math.dist(pts[0], pts[-1]) < 12:
+            return
+        for k in range(len(pts) - 1):
+            (ax, ay), (bx, by) = pts[k], pts[k + 1]
+            L = math.dist((ax, ay), (bx, by))
+            n = max(1, int(L / 14))
+            for j in range(0, n, 2):
+                p0, p1 = j / n, min(1.0, (j + 1) / n)
+                d.line((lerp(ax, bx, p0), lerp(ay, by, p0), lerp(ax, bx, p1), lerp(ay, by, p1)),
+                       fill=rgba(gcol, 170 * alpha), width=3)
+        (ax, ay), (bx, by) = pts[-2], pts[-1]
+        ang = math.atan2(by - ay, bx - ax)
+        h = 13
+        d.polygon([(bx, by), (bx - h * math.cos(ang - 0.45), by - h * math.sin(ang - 0.45)),
+                   (bx - h * math.cos(ang + 0.45), by - h * math.sin(ang + 0.45))], fill=rgba(gcol, 200 * alpha))
+
+    def draw_units(self, d, v, sh, local, T):
+        for faction, code, name, xy, ukind, frac, opts in sh.get("units", []):
+            t0 = sh["start"] + frac * sh["dur"]
+            al = ease((T - t0) / 0.35) * (1 - ease((local - sh["dur"] + 0.4) / 0.35))
+            if "until" in opts:
+                al *= 1 - ease((T - opts["until"]) / 0.5)
+            if al <= 0:
+                continue
+            pos = path_pos(xy, T)
+            if not isinstance(xy[0], (int, float)) and xy[0][0] - 1.2 < T < xy[-1][0]:
+                ahead = [ui(v.ll(*pos))] + [ui(v.ll(*p)) for t, p in xy if t > T]
+                self.draw_route(d, ahead, faction, al * 0.9)
+            self.draw_unit(d, ui(v.ll(*pos)), faction, code, name, ukind, al,
+                           hp=keyval(opts.get("hp"), T), rank=opts.get("rank", "XX"))
+
+    def puff(self, d, x, y, age, size=1.0, life=0.9):
+        if age < 0 or age > life:
+            return
+        q = age / life
+        s = size * Z
+        if age < 0.22:
+            r = 10 * s * (1 - age / 0.22) + 3 * s
+            d.ellipse((x - r * 1.8, y - r * 1.8, x + r * 1.8, y + r * 1.8), fill=rgba((255, 170, 70), 90))
+            d.ellipse((x - r, y - r, x + r, y + r), fill=rgba((255, 238, 190), 240))
+        r = (6 + q * 34) * s
+        d.ellipse((x - r, y - r, x + r, y + r), outline=rgba((255, 150, 60), 170 * (1 - q)), width=max(1, int(2 * s)))
+        r = (5 + q * 15) * s
+        d.ellipse((x - r, y - r - q * 10 * s, x + r, y + r - q * 10 * s), fill=rgba((70, 64, 58), 110 * (1 - q)))
+
+    def draw_bombard(self, d, v, b, T):
+        (lon, lat), rad, t0, t1 = b[:4]
+        rate = b[4] if len(b) > 4 else 6
+        size = b[5] if len(b) > 5 else 1.0
+        if T < t0 or T > t1 + 1:
+            return
+        cx, cy = v.ll(lon, lat)
+        R = rad * v.s
+        cur = int((T - t0) * rate)
+        for j in range(max(0, cur - int(rate) - 1), cur + 1):
+            ts = t0 + j / rate
+            if ts > t1:
+                break
+            ang, rr = rnd(lon, j, 1) * 6.283, math.sqrt(rnd(lat, j, 2))
+            x = cx + math.cos(ang) * R * rr
+            y = cy + math.sin(ang) * R * rr * 0.7
+            self.puff(d, x, y, T - ts, size)
+
+    def draw_battle(self, d, dm, v, b, T):
+        (lon, lat), t0, t1 = b[:3]
+        adv = b[3] if len(b) > 3 else 0.75
+        att, dfn = (b[4], b[5]) if len(b) > 5 else ("US", "JAPAN")
+        al = ease((T - t0) / 0.4) * (1 - ease((T - t1) / 0.5))
+        if al <= 0:
+            return
+        mx, my = v.ll(lon, lat)
+        for j in range(int((T - t0) * 5) - 5, int((T - t0) * 5) + 1):
+            ts = t0 + j / 5
+            if j < 0 or ts > t1:
+                continue
+            ang, rr = rnd(lon, lat, j) * 6.283, 0.35 + 0.65 * rnd(lat, j)
+            self.puff(dm, mx + math.cos(ang) * 70 * rr * Z, my + math.sin(ang) * 50 * rr * Z, T - ts, 0.8)
+        x, y = ui((mx, my))
+        a = 255 * al
+        pulse = 0.5 + 0.5 * math.sin(T * 9)
+        r = 19
+        d.ellipse((x - r - 6, y - r - 6, x + r + 6, y + r + 6), outline=rgba((255, 140, 50), a * (0.3 + 0.5 * pulse)), width=3)
+        d.ellipse((x - r, y - r, x + r, y + r), fill=rgba((24, 18, 14), a * 0.92), outline=rgba((235, 200, 140), a), width=2)
+        for sgn in (1, -1):
+            d.line((x - 10 * sgn, y + 10, x + 10 * sgn, y - 10), fill=rgba((240, 232, 214), a), width=3)
+            d.line((x - 10 * sgn - 4 * sgn, y + 6, x - 10 * sgn + 4 * sgn, y + 14), fill=rgba((240, 232, 214), a), width=3)
+        share = lerp(0.5, adv, ease_io3((T - t0) / max(0.5, t1 - t0)))
+        bw = 74
+        bx0, by0 = x - bw / 2, y + r + 8
+        d.rectangle((bx0 - 1, by0 - 1, bx0 + bw + 1, by0 + 8), fill=rgba((0, 0, 0), a * 0.8))
+        d.rectangle((bx0, by0, bx0 + bw * share, by0 + 7), fill=rgba(S.FACTIONS[att][1], a))
+        d.rectangle((bx0 + bw * share, by0, bx0 + bw, by0 + 7), fill=rgba(S.FACTIONS[dfn][1], a))
+
+    SHIP = {"C": (46, 11), "B": (40, 9), "D": (24, 5), "T": (28, 8), "L": (12, 5)}
+
+    def draw_ship(self, d, x, y, ang, kind, faction, al, moving, size=1.0):
+        L, Bm = (q * size * Z for q in self.SHIP[kind])
+        ca, sa = math.cos(ang), math.sin(ang)
+
+        def P(u, w):
+            return x + u * ca - w * sa, y + u * sa + w * ca
+        a = 255 * al
+        if moving:
+            for side in (1, -1):
+                d.line((P(-L * 0.45, side * Bm * 0.4), P(-L * 1.6, side * L * 0.55)), fill=rgba((215, 225, 230), 90 * al), width=2)
+            d.line((P(-L * 0.5, 0), P(-L * 2.2, 0)), fill=rgba((200, 215, 225), 60 * al), width=max(2, int(Bm * 0.5)))
+        hull = [P(L / 2, 0), P(L * 0.28, Bm / 2), P(-L / 2, Bm / 2), P(-L / 2, -Bm / 2), P(L * 0.28, -Bm / 2)]
+        d.polygon([(px + 3, py + 3) for px, py in hull], fill=rgba((0, 0, 0), a * 0.45))
+        base = mixc(S.FACTIONS[faction][0], (170, 172, 176), 0.55)
+        if kind == "C":
+            deck = [P(L / 2, -Bm * 0.55), P(L / 2, Bm * 0.55), P(-L / 2, Bm * 0.55), P(-L / 2, -Bm * 0.55)]
+            d.polygon(hull, fill=rgba(base, a))
+            d.polygon(deck, fill=rgba(mixc(base, (60, 60, 60), 0.35), a), outline=rgba((230, 230, 230), a * 0.8))
+            d.polygon([P(L * 0.1, Bm * 0.55), P(L * 0.1, Bm * 0.85), P(-L * 0.1, Bm * 0.85), P(-L * 0.1, Bm * 0.55)],
+                      fill=rgba((220, 220, 220), a))
+        else:
+            d.polygon(hull, fill=rgba(base, a), outline=rgba((235, 235, 235), a * 0.8))
+            if kind in ("B", "D"):
+                for u in ((0.25, -0.25) if kind == "B" else (0.2,)):
+                    r = Bm * 0.32
+                    cx, cy = P(L * u, 0)
+                    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=rgba((235, 235, 235), a))
+            elif kind == "T":
+                d.polygon([P(-L * 0.15, -Bm * 0.3), P(-L * 0.15, Bm * 0.3), P(-L * 0.35, Bm * 0.3), P(-L * 0.35, -Bm * 0.3)],
+                          fill=rgba((235, 235, 235), a))
+        return P
+
+    def draw_fleet(self, d, v, fl, T):
+        path = fl["path"]
+        t_in = fl.get("at", path[0][0])
+        al = ease((T - t_in) / 0.6) * (1 - ease((T - fl.get("until", 1e9)) / 0.6))
+        if al <= 0:
+            return
+        pos = path_pos(path, T)
+        x, y = v.ll(*pos)
+        nxt = path_pos(path, T + 0.08)
+        prv = path_pos(path, T - 0.08)
+        X1, Y1 = v.ll(*nxt)
+        X0, Y0 = v.ll(*prv)
+        moving = math.dist((X0, Y0), (X1, Y1)) > 0.05
+        if moving:
+            ang = math.atan2(Y1 - Y0, X1 - X0)
+        else:
+            (ax, ay), (bx, by) = v.ll(*path[-2][1]) if len(path) > 1 else (x - 1, y), v.ll(*path[-1][1])
+            ang = math.atan2(by - ay, bx - ax)
+        ships = fl.get("ships", "BCDDTTTT")
+        sp = fl.get("spacing", 34) * Z * fl.get("size", 1.4)
+        ca, sa = math.cos(ang), math.sin(ang)
+        fire = fl.get("fire")
+        for k, kind in enumerate(ships):
+            r = (k + 1) // 2
+            side = 1 if k % 2 else -1
+            u = -r * sp * 0.85 + (rnd(k, 3) - 0.5) * sp * 0.3
+            w = side * r * sp * 0.55 + (rnd(k, 4) - 0.5) * sp * 0.3
+            bob = math.sin(T * 1.3 + k) * 1.2
+            sx, sy = x + u * ca - w * sa, y + u * sa + w * ca + bob
+            P = self.draw_ship(d, sx, sy, ang, kind, fl["f"], al, moving, fl.get("size", 1.4))
+            if fire and fire[0] <= T <= fire[1] and kind in "BD":
+                ph = (T * 1.6 + rnd(k, 9)) % 1.0
+                if ph < 0.12:
+                    fx, fy = P(0, -self.SHIP[kind][1] * Z * 1.7)
+                    rr = 9 * Z * (1 - ph / 0.12) + 3
+                    d.ellipse((fx - rr, fy - rr, fx + rr, fy + rr), fill=rgba((255, 226, 160), 230 * al))
+                    d.ellipse((fx - rr * 2, fy - rr * 2, fx + rr * 2, fy + rr * 2), fill=rgba((255, 160, 70), 70 * al))
+        if fl.get("label"):
+            self.fleet_labels.append((ui((x, y)), fl["label"], fl["f"], al))
+
+    def draw_landing(self, d, v, L, T):
+        A, B = v.ll(*L["frm"]), v.ll(*L["to"])
+        t0, t1 = L["t"]
+        if T < t0 or T > t1 + 2.0:
+            return
+        n = L.get("n", 14)
+        width = L.get("width", 160) * Z
+        ang = math.atan2(B[1] - A[1], B[0] - A[0])
+        px, py = -math.sin(ang), math.cos(ang)
+        for k in range(n):
+            off = (k / max(1, n - 1) - 0.5) * width
+            j = (rnd(k, 11) - 0.5) * 18 * Z
+            sx, sy = A[0] + px * (off * 1.25 + j), A[1] + py * (off * 1.25 + j)
+            ex, ey = B[0] + px * off, B[1] + py * off
+            tk = t0 + (t1 - t0) * 0.35 * rnd(k, 12)
+            du = (t1 - t0) * 0.6 * (0.85 + 0.3 * rnd(k, 13))
+            p = (T - tk) / du
+            if p < 0:
+                continue
+            al = ease(p * 4) * (1 - ease((T - tk - du - 0.6) / 1.0))
+            if al <= 0:
+                continue
+            e = ease_io3(min(1.0, p))
+            x, y = lerp(sx, ex, e), lerp(sy, ey, e)
+            if p < 1:
+                self.draw_ship(d, x, y, ang, "L", L["f"], al, True, 1.4)
+            else:
+                age = T - tk - du
+                if age < 0.6:
+                    r = 4 + age * 30
+                    d.ellipse((x - r, y - r, x + r, y + r), outline=rgba((230, 240, 245), 200 * (1 - age / 0.6)), width=2)
+                d.ellipse((x - 3, y - 3, x + 3, y + 3), fill=rgba(S.FACTIONS[L["f"]][1], 220 * al))
+
+    def draw_plan(self, img, v, T):
+        plan = S.PLAN
+        span = W / v.s
+        pa = clamp((math.log(0.45) - math.log(span)) / (math.log(0.45) - math.log(0.09)))
+        if pa <= 0:
+            return img
+        pv = v.scaled(K)
+        layer = Image.new("RGB", img.size, plan["street"])
+        md = ImageDraw.Draw(layer)
+
+        def poly(r):
+            return [pv.ll(lon, lat) for lon, lat in r]
+        for r in self.plan_blocks:
+            md.polygon(poly(r), fill=plan["block"])
+        for r in plan.get("roads", []):
+            md.line(poly(r), fill=plan["road"], width=int(max(2, 0.00028 * pv.s)))
+        for r in self.plan_water:
+            md.polygon(poly(r), fill=plan["water"], outline=plan["water_edge"])
+        for r in plan["parks"]:
+            md.polygon(poly(r), fill=plan["park"])
+        for r in plan["grounds"]:
+            md.polygon(poly(r), fill=plan["ground"])
+        rr = max(2.0, 0.00013 * pv.s)
+        for lon, lat, k in self.plan_trees:
+            x, y = pv.ll(lon, lat)
+            q = rr * (0.7 + 0.6 * k)
+            md.ellipse((x - q, y - q, x + q, y + q), fill=plan["tree"] if k > 0.4 else plan["tree2"])
+        for r in plan["grounds"]:
+            md.line(poly(r) + poly(r)[:1], fill=plan["wall"], width=int(max(2, 3 * K * Z)))
+        for name, r, style in plan["buildings"]:
+            if style == "ruin":
+                md.polygon(poly(r), fill=plan["ruin"], outline=plan["ruin_edge"])
+            else:
+                md.polygon(poly(r), fill=plan["bldg"], outline=plan["bldg_edge"])
+        if pa >= 1:
+            return layer
+        return Image.blend(img, layer, pa)
+
+    def draw_lights(self, d, v, T):
+        span = W / v.s
+        if span > 0.2:
+            return
+        L = 0.012 * v.s
+        for k, (lon, lat) in enumerate(S.PLAN.get("lights", [])):
+            x, y = v.ll(lon, lat)
+            ang = -math.pi / 2 + math.sin(T * 0.5 + k * 1.9) * 1.1 + k
+            for w, a in ((0.14, 12), (0.07, 18)):
+                d.polygon([(x, y), (x + L * math.cos(ang - w), y + L * math.sin(ang - w)),
+                           (x + L * math.cos(ang + w), y + L * math.sin(ang + w))], fill=rgba((230, 236, 255), a))
+
     def draw_cities(self, d, v, sh, local, alpha):
         span = UW / v.s
+        if span < 0.3:
+            return
         max_rank = 0 if span > 250 else 1 if span > 150 else 2 if span > 90 else 3 if span > 45 else \
             5 if span > 15 else 7 if span > 4 else 10
         taken = [ui(v.ll(lab[1], lab[2])) for lab in sh.get("labels", [])]
-        taken += [ui(v.ll(*u[3])) for u in sh.get("units", [])]
+        taken += [ui(v.ll(*path_pos(u[3], -1e9))) for u in sh.get("units", [])]
         f = font("sans", 15 if span > 45 else 16)
         a = 255 * alpha * (0.85 if not sh.get("tactical") else 1.0)
         placed = 0
@@ -808,6 +1145,11 @@ class Renderer:
             d.ellipse((x - 9, y - 9, x + 9, y + 9), outline=rgba(CREAM, a * 0.7), width=2)
             d.ellipse((x - 4, y - 4, x + 4, y + 4), fill=rgba(CREAM, a))
             text(d, (x + 14, y), name, font("sans_m", 21), rgba(CREAM, a), "lm")
+        elif kind == "gate":
+            d.rectangle((x - 6, y - 6, x + 6, y + 6), fill=rgba((30, 26, 20), a), outline=rgba(CREAM, a), width=2)
+            text(d, (x + 12, y), name, font("sans_m", 17), rgba((222, 214, 196), a), "lm")
+        elif kind == "bldg":
+            text(d, (x, y), name, font("sans_m", 18), rgba(CREAM, a), "mm")
         elif kind == "warn":
             f = font("sans_m", 22)
             bx = d.textbbox((x, y), name, font=f, anchor="mm")
@@ -854,16 +1196,16 @@ class Renderer:
 
         # scale bar + coordinates
         km_per_px = 111.32 * math.cos(math.radians(v.lat_center())) / v.s
-        nice = min((1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000), key=lambda n: abs(n / km_per_px - 140))
+        nice = min((0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000), key=lambda n: abs(n / km_per_px - 140))
         px = nice / km_per_px / Z
         x1, y = UW - 56, UH - 64
         d.line((x1 - px, y, x1, y), fill=rgba(GRAY, a), width=2)
         for xx in (x1 - px, x1):
             d.line((xx, y - 6, xx, y + 6), fill=rgba(GRAY, a), width=2)
-        d.text((x1, y - 10), f"{nice} km", font=font("sans", 14), fill=rgba(GRAY, a), anchor="rb")
+        d.text((x1, y - 10), f"{nice:g} km" if nice >= 1 else f"{int(nice * 1000)} m", font=font("sans", 14), fill=rgba(GRAY, a), anchor="rb")
         lat = v.lat_center()
         lon = (v.cx + 180) % 360 - 180
-        d.text((x1, y + 12), f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'}   {abs(lon):.2f}°{'E' if lon >= 0 else 'UW'}",
+        d.text((x1, y + 12), f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'}   {abs(lon):.2f}°{'E' if lon >= 0 else 'W'}",
                font=font("sans", 13), fill=rgba(GRAY, a * 0.8), anchor="ra")
 
     def draw_territory(self, d, T, alpha):
@@ -1163,6 +1505,8 @@ class Renderer:
         local = T - sh["start"]
         v = View(tl.camera(T), tl.shake(T))
         img = self.draw_map(T, v, sh, local)
+        if hasattr(S, "PLAN"):
+            img = self.draw_plan(img, v, T)
 
         kind = sh["kind"]
         dim = {"title": 0.42, "fates": 0.3, "end": 0.14}.get(kind)
@@ -1185,6 +1529,21 @@ class Renderer:
         if kind in ("map", "fates", "title"):
             self.draw_cities(d, v, sh, local, 1.0 if kind == "map" else 0.35)
         if kind == "map":
+            self.fleet_labels = []
+            if hasattr(S, "PLAN"):
+                self.draw_lights(dm, v, T)
+            for b in sh.get("bombard", []):
+                self.draw_bombard(dm, v, b, T)
+            for fl in sh.get("fleets", []):
+                self.draw_fleet(dm, v, fl, T)
+            for L in sh.get("landings", []):
+                self.draw_landing(dm, v, L, T)
+            for (x, y), name, f, al in self.fleet_labels:
+                fnt = font("sans_m", 15)
+                tw = fnt.getlength(name)
+                d.rectangle((x - tw / 2 - 8, y + 30, x + tw / 2 + 8, y + 54), fill=rgba((8, 10, 14), 200 * al))
+                d.rectangle((x - tw / 2 - 8, y + 30, x - tw / 2 - 5, y + 54), fill=rgba(S.FACTIONS[f][1], 255 * al))
+                d.text((x, y + 42), name, font=fnt, fill=rgba((240, 240, 240), 255 * al), anchor="mm")
             for a, b, faction, frac in sh.get("arrows", []):
                 dt = local - frac * sh["dur"]
                 if dt > 0:
@@ -1201,10 +1560,16 @@ class Renderer:
                 al = ease((local - 0.9 - 0.25 * k) / 0.4) * (1 - ease((local - sh["dur"] + 0.4) / 0.35))
                 if al > 0:
                     self.draw_label(d, v, label, al)
-            for faction, code, name, xy, ukind, frac in sh.get("units", []):
-                al = ease((local - frac * sh["dur"]) / 0.35) * (1 - ease((local - sh["dur"] + 0.4) / 0.35))
+            for xy, t0 in sh.get("marks", []):
+                al = ease((T - t0) / 0.8)
                 if al > 0:
-                    self.draw_unit(d, ui(v.ll(*xy)), faction, code, name, ukind, al)
+                    x, y = ui(v.ll(*xy))
+                    fl = 0.85 + 0.15 * math.sin(T * 2.2 + xy[0])
+                    for r, aa in ((16, 30), (9, 70), (4, 235)):
+                        d.ellipse((x - r * fl, y - r * fl, x + r * fl, y + r * fl), fill=rgba((255, 236, 200), aa * al))
+            for b in sh.get("battles", []):
+                self.draw_battle(d, dm, v, b, T)
+            self.draw_units(d, v, sh, local, T)
 
         if kind in ("map", "fates"):
             hud_a = ease(local / 0.8) if prev_kind == "title" else 1.0
