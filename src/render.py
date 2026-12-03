@@ -1335,6 +1335,22 @@ class Renderer:
             text(d, (x + 12, y), name, font("sans_m", 17), rgba((222, 214, 196), a), "lm")
         elif kind == "bldg":
             text(d, (x, y), name, font("sans_m", 18), rgba(CREAM, a), "mm")
+        elif kind == "beach":
+            dx, dy = rest[1] if len(rest) > 1 else (0, -40)
+            sand = (240, 210, 140)
+            tx, ty = x + dx, y + dy
+            d.line((x, y, tx, ty), fill=rgba(sand, a * 0.85), width=2)
+            d.ellipse((x - 10, y - 10, x + 10, y + 10), outline=rgba(sand, a), width=2)
+            d.polygon([(x, y - 5), (x + 5, y), (x, y + 5), (x - 5, y)], fill=rgba(sand, a))
+            f = font("sans_m", 20)
+            anchor = "rm" if dx < 0 else "lm" if dx > 0 else ("mb" if dy < 0 else "mt")
+            pad = 8 if dx else 0
+            ox = -pad if dx < 0 else pad
+            oy = 0 if dx else (-6 if dy < 0 else 6)
+            bx = d.textbbox((tx + ox, ty + oy), name, font=f, anchor=anchor)
+            d.rectangle((bx[0] - 8, bx[1] - 5, bx[2] + 8, bx[3] + 5), fill=rgba((14, 14, 12), a * 0.82),
+                        outline=rgba(sand, a * 0.9), width=1)
+            d.text((tx + ox, ty + oy), name, font=f, fill=rgba((250, 236, 200), a), anchor=anchor)
         elif kind == "warn":
             f = font("sans_m", 22)
             bx = d.textbbox((x, y), name, font=f, anchor="mm")
@@ -1746,6 +1762,8 @@ class Renderer:
                 self.draw_nuke_ui(d, v, xy, local - frac * sh["dur"])
             for k, label in enumerate(sh.get("labels", [])):
                 al = ease((local - 0.9 - 0.25 * k) / 0.4) * (1 - ease((local - sh["dur"] + 0.4) / 0.35))
+                if len(label) > 5:
+                    al *= 1 - ease((T - label[5]) / 0.5)
                 if al > 0:
                     self.draw_label(d, v, label, al)
             for xy, t0 in sh.get("marks", []):
