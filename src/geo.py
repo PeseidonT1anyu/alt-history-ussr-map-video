@@ -10,7 +10,7 @@ from shapely.ops import unary_union
 
 ROOT = Path(__file__).resolve().parent.parent
 RAW = ROOT / "data" / "raw"
-CACHE = ROOT / "build" / "geo_v6.pkl"
+CACHE = ROOT / "build" / "geo_v7.pkl"
 
 # Natural Earth's China point-of-view edition: Taiwan, South Tibet (藏南), Aksai Chin and the
 # South China Sea islands are drawn as part of China. It only exists at 1:10m, so the wide
@@ -19,8 +19,11 @@ COUNTRIES = "ne_10m_admin_0_countries_chn"
 LODS = {"wide": 0.06, "near": 0.008}
 ALIASES = {"KAB": "KAZ", "SAH": "MAR", "SDS": "SSD", "KOS": "SRB",
            "HKG": "CHN", "MAC": "CHN", "SCR": "CHN", "TWN": "CHN"}
-# Dongsha (Pratas) is missing from the source data.
-EXTRA = {"CHN": [[(116.68, 20.73), (116.73, 20.73), (116.74, 20.70), (116.70, 20.68), (116.67, 20.70), (116.68, 20.73)]]}
+# Dongsha (Pratas) and the Diaoyu Islands (钓鱼岛及其附属岛屿) are missing from the source data.
+EXTRA = {"CHN": [[(116.68, 20.73), (116.73, 20.73), (116.74, 20.70), (116.70, 20.68), (116.67, 20.70), (116.68, 20.73)],
+                 [(123.45, 25.755), (123.495, 25.76), (123.53, 25.75), (123.52, 25.735), (123.47, 25.737), (123.45, 25.755)],
+                 [(123.67, 25.93), (123.69, 25.935), (123.70, 25.92), (123.68, 25.915), (123.67, 25.93)],
+                 [(124.55, 25.925), (124.565, 25.93), (124.57, 25.92), (124.555, 25.915), (124.55, 25.925)]]}
 # South China Sea dashed line (十段线), each dash as (lon, lat) endpoints.
 DASH_LINE = [((109.95, 16.9), (110.2, 15.6)), ((110.0, 13.2), (109.85, 11.9)), ((109.5, 9.2), (109.3, 7.9)),
              ((110.0, 5.6), (111.1, 4.6)), ((112.1, 3.95), (113.3, 4.0)), ((114.8, 5.8), (115.7, 6.9)),

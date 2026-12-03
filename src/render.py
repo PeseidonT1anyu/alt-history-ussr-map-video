@@ -141,6 +141,9 @@ class D:
     def ellipse(self, xy, fill=None, outline=None, width=1):
         self.d.ellipse(sc(xy, self.k), fill=fill, outline=outline, width=self._w(width))
 
+    def arc(self, xy, start, end, fill=None, width=1):
+        self.d.arc(sc(xy, self.k), start, end, fill=fill, width=self._w(width))
+
     def text(self, xy, s, font=None, fill=None, anchor=None, stroke=0, stroke_fill=None):
         self.d.text(sc(xy, self.k), s, font=font.at(self.k), fill=fill, anchor=anchor,
                     stroke_width=int(round(stroke * self.k)), stroke_fill=stroke_fill)
@@ -260,6 +263,11 @@ class Timeline:
 
     def shake(self, T):
         for sh in self.shots:
+            for _, frac in sh.get("nukes", []):
+                dt = T - (sh["start"] + frac * sh["dur"])
+                if 0 <= dt < 1.6:
+                    amp = 16 * (1 - dt / 1.6) ** 1.5
+                    return amp * math.sin(dt * 83), amp * math.cos(dt * 61)
             st = sh.get("stamp")
             if st:
                 dt = T - (sh["start"] + st["at"] * sh["dur"]) - 0.12
@@ -484,6 +492,8 @@ class Renderer:
         self.grain = [make_grain(k) for k in range(6)]
         self.art = {k: make_art(k) for k in ("hall", "bank", "pipe")}
         self.fleet_labels = []
+        if any(sh.get("nukes") for sh in tl.shots):
+            self._build_nuke()
         if hasattr(S, "PLAN"):
             self._build_plan(S.PLAN)
         self.outlines = {}
@@ -498,6 +508,111 @@ class Renderer:
                     entry[f] = cache[isos]
                 events.append((at, entry))
             self.outlines[lod] = events
+
+    def _build_nuke(self):
+        n = periodic_noise(512, 1.5, 31) * 0.55 + periodic_noise(512, 0.7, 32) * 0.45
+        y, x = (np.mgrid[0:512, 0:512] - 255.5) / 255.5
+        r = np.sqrt(x * x + y * y)
+        alpha = np.clip((1 - r ** 1.6) * 1.6 + (n - 0.5) * 1.4 - 0.15, 0, 1)
+        shade = 0.75 + 0.6 * n - 0.25 * r
+        rgb = np.stack([205 * shade, 196 * shade, 184 * shade], -1)
+        self.cloud = Image.fromarray(np.dstack([np.clip(rgb, 0, 255), alpha * 255]).astype(np.uint8), "RGBA")
+        gy, gx = np.mgrid[0:H * K, 0:W * K].astype(np.float32)
+        self.gx, self.gy = gx, gy
+
+    def apply_nuke(self, img, v, xy, dt):
+        """Fat Man-class (~21 kt) airburst seen from above, to scale."""
+        if dt < 0 or dt > 7.0:
+            return img
+        pv = v.scaled(K)
+        cx, cy = pv.ll(*xy)
+        km = 111.32 * math.cos(math.radians(xy[1])) / pv.s
+
+        def R(k):
+            return k / km
+        dist = np.hypot(self.gx - cx, self.gy - cy)
+        arr = np.asarray(img).astype(np.float32)
+        rs = R(9.0) * clamp(dt / 4.0) ** 0.6
+        burnt = clamp(dt / 0.7)
+        m = np.clip((R(1.8) * ease(burnt) - dist) / R(0.6), 0, 1)[..., None] * 0.82
+        arr = arr * (1 - m) + np.array([34, 26, 22], np.float32) * m
+        m2 = ((dist < rs) * np.clip((R(3.6) - dist) / R(1.6), 0, 1))[..., None] * 0.38
+        arr = arr * (1 - m2) + np.array([62, 56, 50], np.float32) * m2
+        arr = arr * (1 - 0.4 * ease((dt - 0.2) / 1.6))
+        heat = math.exp(-dt / 1.3) * clamp(dt / 0.05)
+        glow = np.exp(-(dist / R(3.5 + 2.0 * min(dt, 2.0))) ** 2)[..., None] * heat
+        arr = arr + glow * np.array([255, 150, 70], np.float32) * 1.1
+        ember = np.exp(-(dist / R(3.0)) ** 2)[..., None] * 0.35 * ease((dt - 1.0) / 1.5)
+        arr = arr + ember * np.array([200, 70, 20], np.float32)
+        if dt > 0.5:
+            cr = R(0.6 + 5.0 * ease((dt - 0.4) / 4.0))
+            size = max(8, int(cr * 2))
+            cl = self.cloud.resize((size, size), Image.BILINEAR).rotate(dt * 5, resample=Image.BILINEAR)
+            ca = np.asarray(cl).astype(np.float32)
+            a = ca[..., 3:4] / 255 * 0.95 * ease((dt - 0.4) / 0.7) * (1 - ease((dt - 6.0) / 1.0))
+            col = ca[..., :3]
+            lit = heat * 0.8
+            col = col * (1 - lit) + np.array([240, 140, 70], np.float32) * lit
+            ox, oy = int(cx + R(0.35) * dt - size / 2), int(cy - R(0.12) * dt - size / 2)
+            x0, y0 = max(0, ox), max(0, oy)
+            x1, y1 = min(arr.shape[1], ox + size), min(arr.shape[0], oy + size)
+            if x1 > x0 and y1 > y0:
+                sub = (slice(y0 - oy, y1 - oy), slice(x0 - ox, x1 - ox))
+                aa = a[sub]
+                arr[y0:y1, x0:x1] = arr[y0:y1, x0:x1] * (1 - aa) + col[sub] * aa
+        rf = R(0.3 + 0.45 * ease(dt / 0.45))
+        fb = clamp(1 - (dt - 0.5) / 2.2)
+        if fb > 0:
+            q = np.clip(dist / rf, 0, 1)[..., None]
+            f = np.clip(1 - dist / rf, 0, 1)[..., None] ** 0.5 * fb
+            col = np.array([255, 252, 238], np.float32) * (1 - q) + np.array([255, 140, 44], np.float32) * q
+            arr = arr * (1 - f) + col * f
+        if dt < 4.5:
+            k = 1 - dt / 4.5
+            ring = np.exp(-((dist - rs) / R(0.10 + 0.08 * dt)) ** 2)[..., None]
+            band = np.exp(-((dist - rs + R(0.7)) / R(0.55)) ** 2)[..., None]
+            arr = arr + ring * np.array([235, 238, 242], np.float32) * 0.85 * k + band * np.array([90, 80, 66], np.float32) * k
+        if dt < 1.6:
+            fl = 1.0 if dt < 0.06 else math.exp(-(dt - 0.06) / 0.3) * 0.92
+            arr = arr * (1 - fl) + np.array([255, 248, 236], np.float32) * fl
+        return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
+
+    def draw_nuke_ui(self, d, v, xy, dt):
+        x, y = ui(v.ll(*xy))
+        km = 111.32 * math.cos(math.radians(xy[1])) / v.s * Z
+        if -1.8 < dt < 0:
+            k = ease((dt + 1.8) / 0.4)
+            r = 40 + 80 * clamp(-dt / 1.8)
+            spin = dt * 1.4
+            for j in range(12):
+                a0 = spin + j * math.pi / 6
+                d.arc((x - r, y - r, x + r, y + r), math.degrees(a0), math.degrees(a0 + 0.3),
+                      fill=rgba((255, 90, 70), 230 * k), width=2)
+            for ang in (0, math.pi / 2, math.pi, 3 * math.pi / 2):
+                d.line((x + math.cos(ang) * (r + 6), y + math.sin(ang) * (r + 6),
+                        x + math.cos(ang) * (r - 14), y + math.sin(ang) * (r - 14)), fill=rgba((255, 90, 70), 230 * k), width=2)
+            text(d, (x + r + 14, y - 12), "瞄准点 · 小仓陆军造兵厂", font("sans_m", 18), rgba((255, 214, 200), 255 * k), "lm")
+            if dt > -0.6:
+                q = (dt + 0.6) / 0.6
+                rr = 7 * (1 - q) + 2
+                d.ellipse((x - rr, y - rr, x + rr, y + rr), fill=rgba((20, 20, 20), 255), outline=rgba((255, 240, 220), 255))
+        if dt > 1.0:
+            k = ease((dt - 1.0) / 1.0)
+            for j in range(46):
+                ang, rr = rnd(j, 41) * 6.283, math.sqrt(rnd(j, 42)) * 3.2 / km
+                fx, fy = x + math.cos(ang) * rr, y + math.sin(ang) * rr * 0.9
+                fl = 0.55 + 0.45 * math.sin(dt * (6 + 5 * rnd(j, 43)) + j)
+                q = (2.5 + 2.5 * rnd(j, 44)) * fl
+                d.ellipse((fx - q * 2.2, fy - q * 2.2, fx + q * 2.2, fy + q * 2.2), fill=rgba((255, 120, 40), 60 * k * fl))
+                d.ellipse((fx - q, fy - q, fx + q, fy + q), fill=rgba((255, 200, 120), 200 * k * fl))
+        if dt > 2.4:
+            k = ease((dt - 2.4) / 0.6)
+            for rad, label in ((1.6, "1.6 km  全毁"), (3.2, "3.2 km  严重破坏")):
+                r = rad / km
+                for j in range(36):
+                    if j % 2 == 0:
+                        d.arc((x - r, y - r, x + r, y + r), j * 10, j * 10 + 10, fill=rgba((255, 214, 170), 180 * k), width=2)
+                text(d, (x + r * 0.71 + 8, y + r * 0.71 + 8), label, font("sans_m", 17), rgba((255, 226, 196), 255 * k), "lm")
 
     def _build_plan(self, plan):
         from shapely.geometry import Polygon, box
@@ -752,7 +867,7 @@ class Renderer:
 
     def draw_arc(self, d, v, a, b, kind, dt):
         A, B = v.ll(*a), v.ll(*b)
-        bend = -0.28 if kind != "pipe" else -0.12
+        bend = 0.0 if kind == "b29" else -0.28 if kind != "pipe" else -0.12
         if kind == "pipe":
             p = ease(dt / 2.5)
             pts = bezier(A, B, bend, 64, p)
@@ -780,26 +895,17 @@ class Renderer:
                 d.ellipse((x - 6, y - 6, x + 6, y + 6), fill=rgba((255, 220, 150), 255))
                 d.ellipse((x - 14, y - 14, x + 14, y + 14), outline=rgba((255, 150, 60), 120), width=3)
             else:
-                s = 13 * Z
+                s = (19 if kind == "b29" else 13) * Z
                 shape = [(s * 1.4, 0), (-s, s * 0.9), (-s * 0.5, 0), (-s, -s * 0.9)]
+                if kind == "b29":
+                    shape = [(1.45, 0), (1.3, 0.1), (0.3, 0.12), (0.12, 1.45), (-0.12, 1.45), (-0.18, 0.12),
+                             (-1.05, 0.08), (-1.2, 0.5), (-1.35, 0.5), (-1.3, 0), (-1.35, -0.5), (-1.2, -0.5),
+                             (-1.05, -0.08), (-0.18, -0.12), (-0.12, -1.45), (0.12, -1.45), (0.3, -0.12), (1.3, -0.1)]
+                    shape = [(px * s, py * s) for px, py in shape]
                 d.polygon([(x + px * math.cos(ang) - py * math.sin(ang), y + px * math.sin(ang) + py * math.cos(ang))
                            for px, py in shape], fill=rgba(trail if kind == "kamikaze" else (240, 240, 240), 255))
         elif kind in ("missile", "kamikaze"):
             self.draw_pulse(d, B, dt - travel)
-
-    def draw_nuke(self, d, xy, dt):
-        if dt < 0 or dt > 5.0:
-            return
-        x, y = xy
-        fade = 1 - ease((dt - 3.5) / 1.5)
-        for k in range(4):
-            r = 30 + (dt * 1.1 + k * 0.22) * 260
-            ring_a = 230 * fade * max(0.0, 1 - (dt * 1.1 + k * 0.22) / 1.6)
-            if ring_a > 0:
-                d.ellipse((x - r, y - r, x + r, y + r), outline=rgba((255, 236, 200), ring_a), width=4)
-        core = 140 * (1 - 0.5 * ease(dt / 2.0))
-        for rr, aa in ((core * 1.8, 50), (core * 1.2, 90), (core * 0.7, 170), (core * 0.35, 255)):
-            d.ellipse((x - rr, y - rr, x + rr, y + rr), fill=rgba((255, 214, 150), aa * fade))
 
     def draw_pulse(self, d, xy, dt, color=(255, 160, 60)):
         if dt < 0 or dt > 3.0:
@@ -813,50 +919,64 @@ class Renderer:
         for r, a in ((26, 50), (14, 120), (6, 255)):
             d.ellipse((x - r, y - r, x + r, y + r), fill=rgba(mixc(color, (255, 255, 230), 0.4), a * fade))
 
-    def draw_unit(self, d, xy, faction, code, name, kind, alpha, hp=None, rank="XX"):
+    def draw_unit(self, d, xy, faction, code, name, kind, alpha, hp=None, rank="XX", parent=""):
+        """WWII US (FM 21-30) style symbol: frame + branch sign, size above,
+        designation left, parent formation right."""
         fill, gcol = S.FACTIONS[faction]
         gcol = gcol or (200, 200, 200)
         x, y = xy[0], xy[1] - 10 * (1 - alpha)
         a = 255 * alpha
-        bw, bh = 54, 34
-        x0, y0 = x - bw / 2, y - bh / 2
-        d.text((x0 + 2, y0 - 16), rank, font=font("sans_m", 12), fill=rgba(CREAM, a))
-        d.rectangle((x0 + 3, y0 + 4, x0 + bw + 47, y0 + bh + 10), fill=rgba((0, 0, 0), a * 0.45))
+        bw, bh = 52, 32
+        x0, y0, x1, y1 = x - bw / 2, y - bh / 2, x + bw / 2, y + bh / 2
+        fd = font("sans_m", 18 if len(code) < 4 else 15)
+        fp = font("sans_m", 15)
+        lw = fd.getlength(code) + 10 if code else 0
+        rw = fp.getlength(parent) + 10 if parent else 0
+        d.rectangle((x0 - lw - 4 + 3, y0 - 18 + 3, x1 + rw + 4 + 3, y1 + (12 if hp is not None else 4) + 3),
+                    fill=rgba((0, 0, 0), a * 0.32))
+        d.rectangle((x0 - lw - 4, y0 - 18, x1 + rw + 4, y1 + (12 if hp is not None else 4)),
+                    fill=rgba((10, 12, 16), a * 0.62))
+        d.text((x, y0 - 3), rank, font=font("sans_m", 14), fill=rgba((248, 244, 232), a), anchor="mb")
+        d.rectangle((x0, y0, x1, y1), fill=rgba(mixc(fill, (255, 255, 255), 0.12), a),
+                    outline=rgba((248, 248, 248), a), width=2)
+        ic = rgba((250, 250, 250), a)
+        if kind in ("inf", "abn", "marine"):
+            d.line((x0 + 1, y0 + 1, x1 - 1, y1 - 1), fill=ic, width=2)
+            d.line((x0 + 1, y1 - 1, x1 - 1, y0 + 1), fill=ic, width=2)
+            if kind == "abn":
+                d.arc((x - 11, y1 - 13, x + 11, y1 + 9), 180, 360, fill=ic, width=2)
+            if kind == "marine":
+                d.line((x, y0 + 6, x, y1 - 6), fill=ic, width=2)
+                d.arc((x - 8, y1 - 16, x + 8, y1 - 4), 0, 180, fill=ic, width=2)
+        elif kind == "cav":
+            d.line((x0 + 1, y1 - 1, x1 - 1, y0 + 1), fill=ic, width=2)
+        elif kind in ("armor", "mech"):
+            d.rounded_rectangle((x0 + 9, y0 + 8, x1 - 9, y1 - 8), 8, outline=ic, width=2)
+            if kind == "mech":
+                d.line((x0 + 1, y1 - 1, x1 - 1, y0 + 1), fill=ic, width=2)
+        elif kind == "art":
+            d.ellipse((x - 5, y - 5, x + 5, y + 5), fill=ic)
+        elif kind == "hq":
+            d.line((x0 + 1, y0 + 1, x1 - 1, y1 - 1), fill=ic, width=2)
+            d.line((x0 + 1, y1 - 1, x1 - 1, y0 + 1), fill=ic, width=2)
+            d.line((x0, y1, x0, y1 + 10), fill=ic, width=2)
+        if code:
+            d.text((x0 - 6, y), code, font=fd, fill=rgba((255, 255, 255), a), anchor="rm")
+        if parent:
+            d.text((x1 + 6, y), parent, font=fp, fill=rgba((214, 214, 206), a), anchor="lm")
         if hp is not None:
-            d.rectangle((x0, y0 + bh + 1, x0 + bw + 44, y0 + bh + 7), fill=rgba((10, 10, 10), a * 0.9))
+            hx0, hx1 = x0 - lw, x1 + rw
+            d.rectangle((hx0, y1 + 4, hx1, y1 + 9), fill=rgba((0, 0, 0), a * 0.9))
             col = mixc((220, 60, 50), (120, 210, 90), clamp((hp - 0.2) / 0.6))
-            d.rectangle((x0 + 1, y0 + bh + 2, x0 + 1 + (bw + 42) * clamp(hp), y0 + bh + 6), fill=rgba(col, a))
-        d.rectangle((x0, y0, x0 + bw, y0 + bh), fill=rgba(mixc(fill, (255, 255, 255), 0.15), a * 0.95),
-                    outline=rgba((235, 235, 235), a), width=2)
-        ic = rgba((240, 240, 240), a)
-        if kind == "inf":
-            d.line((x0 + 3, y0 + 3, x0 + bw - 3, y0 + bh - 3), fill=ic, width=2)
-            d.line((x0 + 3, y0 + bh - 3, x0 + bw - 3, y0 + 3), fill=ic, width=2)
-        elif kind == "armor":
-            d.rounded_rectangle((x0 + 10, y0 + 8, x0 + bw - 10, y0 + bh - 8), 9, outline=ic, width=2)
-        elif kind == "naval":
-            d.polygon([(x0 + 8, y0 + 17), (x0 + bw - 8, y0 + 17), (x0 + bw - 14, y0 + 26), (x0 + 14, y0 + 26)], fill=ic)
-            d.rectangle((x - 6, y0 + 9, x + 6, y0 + 17), fill=ic)
-            d.line((x, y0 + 4, x, y0 + 10), fill=ic, width=2)
-        elif kind == "air":
-            d.ellipse((x0 + 10, y0 + 10, x - 1, y0 + bh - 10), outline=ic, width=2)
-            d.ellipse((x + 1, y0 + 10, x0 + bw - 10, y0 + bh - 10), outline=ic, width=2)
-        else:
-            d.polygon([(x, y0 + 5), (x + 9, y0 + 18), (x + 4, y0 + 18), (x + 4, y0 + bh - 5),
-                       (x - 4, y0 + bh - 5), (x - 4, y0 + 18), (x - 9, y0 + 18)], fill=ic)
-        cx0 = x0 + bw + 4
-        d.rectangle((cx0, y0, cx0 + 40, y0 + bh), fill=rgba(mixc(fill, (0, 0, 0), 0.2), a * 0.95),
-                    outline=rgba((235, 235, 235), a * 0.8), width=1)
-        d.text((cx0 + 20, y + 1), code, font=font("sans_m", 17 if len(code) < 4 else 13),
-               fill=rgba((255, 255, 255), a), anchor="mm")
+            d.rectangle((hx0, y1 + 5, hx0 + (hx1 - hx0) * clamp(hp), y1 + 8), fill=rgba(col, a))
         if not name:
             return
         f = font("sans_m", 16)
         tw = f.getlength(name)
-        ly = y0 + bh + 10
-        d.rectangle((x0, ly, x0 + tw + 16, ly + 24), fill=rgba((8, 10, 14), a * 0.8))
-        d.rectangle((x0, ly, x0 + 3, ly + 24), fill=rgba(gcol, a))
-        d.text((x0 + 9, ly + 12), name, font=f, fill=rgba((240, 240, 240), a), anchor="lm")
+        ly = y1 + (14 if hp is not None else 7)
+        d.rectangle((x - tw / 2 - 8, ly, x + tw / 2 + 8, ly + 24), fill=rgba((8, 10, 14), a * 0.8))
+        d.rectangle((x - tw / 2 - 8, ly, x - tw / 2 - 5, ly + 24), fill=rgba(gcol, a))
+        d.text((x, ly + 12), name, font=f, fill=rgba((240, 240, 240), a), anchor="mm")
 
     def draw_route(self, d, pts, faction, alpha):
         gcol = S.FACTIONS[faction][1] or (220, 220, 220)
@@ -889,7 +1009,8 @@ class Renderer:
                 ahead = [ui(v.ll(*pos))] + [ui(v.ll(*p)) for t, p in xy if t > T]
                 self.draw_route(d, ahead, faction, al * 0.9)
             self.draw_unit(d, ui(v.ll(*pos)), faction, code, name, ukind, al,
-                           hp=keyval(opts.get("hp"), T), rank=opts.get("rank", "XX"))
+                           hp=keyval(opts.get("hp"), T) if opts.get("hp") else None,
+                           rank=opts.get("rank", "XX"), parent=opts.get("parent", ""))
 
     def puff(self, d, x, y, age, size=1.0, life=0.9):
         if age < 0 or age > life:
@@ -1507,6 +1628,9 @@ class Renderer:
         img = self.draw_map(T, v, sh, local)
         if hasattr(S, "PLAN"):
             img = self.draw_plan(img, v, T)
+        for psh in tl.shots:
+            for xy, frac in psh.get("nukes", []):
+                img = self.apply_nuke(img, v, xy, T - (psh["start"] + frac * psh["dur"]))
 
         kind = sh["kind"]
         dim = {"title": 0.42, "fates": 0.3, "end": 0.14}.get(kind)
@@ -1555,7 +1679,7 @@ class Renderer:
             for xy, frac in sh.get("pulses", []):
                 self.draw_pulse(dm, v.ll(*xy), local - frac * sh["dur"])
             for xy, frac in sh.get("nukes", []):
-                self.draw_nuke(dm, v.ll(*xy), local - frac * sh["dur"])
+                self.draw_nuke_ui(d, v, xy, local - frac * sh["dur"])
             for k, label in enumerate(sh.get("labels", [])):
                 al = ease((local - 0.9 - 0.25 * k) / 0.4) * (1 - ease((local - sh["dur"] + 0.4) / 0.35))
                 if al > 0:
@@ -1601,10 +1725,6 @@ class Renderer:
         img = img.convert("RGBA")
         img.alpha_composite(ov)
         img = img.convert("RGB")
-        for xy, frac in (sh.get("nukes", []) if kind == "map" else []):
-            dt = local - frac * sh["dur"]
-            if 0 <= dt < 1.2:
-                img = Image.blend(img, new("RGB", (W, H), (255, 246, 228), k=K), 0.85 * (1 - ease(dt / 1.2)))
         fade = min(1.0, T / 1.0, (tl.total - T) / 2.0)
         if fade < 1.0:
             img = Image.blend(new("RGB", (W, H), k=K), img, max(0.0, fade))
@@ -1646,6 +1766,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=mp.cpu_count())
     ap.add_argument("--crf", type=int, default=21)
     ap.add_argument("--scale", type=int, default=1, help="2 renders 3840x2160 (4K)")
+    ap.add_argument("--range", type=float, nargs=2, metavar=("START", "END"), help="render only this span (test clips)")
     args = ap.parse_args()
     FILM = args.film
     S = importlib.import_module(FILMS[FILM])
@@ -1677,15 +1798,19 @@ def main():
     cues = [] if args.no_sfx else tl.cues
     audio.save_wav(wav, audio.mix(tl.total, cues, tl.march_at, tl.adagio_at, ext))
 
-    frames = int(tl.total * FPS)
+    f0, f1 = (int(args.range[0] * FPS), int(args.range[1] * FPS)) if args.range else (0, int(tl.total * FPS))
+    frames = f1 - f0
+    dur = frames / FPS
+    afilter = ["-af", f"afade=t=in:d=0.4,afade=t=out:st={dur - 0.8:.2f}:d=0.8",
+               "-vf", f"fade=t=in:d=0.4,fade=t=out:st={dur - 0.6:.2f}:d=0.6"] if args.range else []
     ff = subprocess.Popen([
         "ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-        "-s", f"{W * K}x{H * K}", "-r", str(FPS), "-i", "-", "-i", str(wav),
-        "-c:v", "libx264", "-preset", "medium", "-crf", str(args.crf), "-pix_fmt", "yuv420p",
+        "-s", f"{W * K}x{H * K}", "-r", str(FPS), "-i", "-", "-ss", f"{f0 / FPS:.3f}", "-i", str(wav),
+        "-c:v", "libx264", "-preset", "medium", "-crf", str(args.crf), "-pix_fmt", "yuv420p", *afilter,
         "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", args.out,
     ], stdin=subprocess.PIPE)
     with mp.get_context("fork").Pool(args.jobs) as pool:
-        for k, buf in enumerate(pool.imap(_work, range(frames), chunksize=4)):
+        for k, buf in enumerate(pool.imap(_work, range(f0, f1), chunksize=4)):
             ff.stdin.write(buf)
             if k % (FPS * 10) == 0:
                 print(f"frame {k}/{frames}", file=sys.stderr)
