@@ -1210,7 +1210,22 @@ class Renderer:
                     d.ellipse((fx - rr, fy - rr, fx + rr, fy + rr), fill=rgba((255, 226, 160), 230 * al))
                     d.ellipse((fx - rr * 2, fy - rr * 2, fx + rr * 2, fy + rr * 2), fill=rgba((255, 160, 70), 70 * al))
         if fl.get("label"):
-            self.fleet_labels.append((ui((x, y)), fl["label"], fl["f"], al))
+            self.fleet_labels.append((ui((x, y)), fl["label"], fl["f"], al, fl.get("flag")))
+
+    @staticmethod
+    def draw_us_flag(d, x, y, w, h, al):
+        """48-star flag, as flown in 1945."""
+        a = 255 * al
+        d.rectangle((x - 1, y - 1, x + w + 1, y + h + 1), fill=rgba((10, 10, 12), a * 0.7))
+        for k in range(13):
+            d.rectangle((x, y + h * k / 13, x + w, y + h * (k + 1) / 13),
+                        fill=rgba((178, 34, 52) if k % 2 == 0 else (245, 245, 240), a))
+        cw, ch = w * 0.4, h * 7 / 13
+        d.rectangle((x, y, x + cw, y + ch), fill=rgba((40, 52, 110), a))
+        for r in range(6):
+            for c in range(8):
+                sx, sy = x + cw * (c + 0.5) / 8, y + ch * (r + 0.5) / 6
+                d.rectangle((sx - 0.35, sy - 0.35, sx + 0.35, sy + 0.35), fill=rgba((250, 250, 250), a))
 
     def draw_landing(self, d, v, L, T):
         A, B = v.ll(*L["frm"]), v.ll(*L["to"])
@@ -1742,9 +1757,13 @@ class Renderer:
                 self.draw_fleet(dm, v, fl, T)
             for L in sh.get("landings", []):
                 self.draw_landing(dm, v, L, T)
-            for (x, y), name, f, al in self.fleet_labels:
+            for (x, y), name, f, al, flag in self.fleet_labels:
                 fnt = font("sans_m", 15)
                 tw = fnt.getlength(name)
+                if y > UH - 190:
+                    x, y = x + tw / 2 + 110, y - 72
+                if flag == "US":
+                    self.draw_us_flag(d, x - tw / 2 - 46, y + 33, 34, 18, al)
                 d.rectangle((x - tw / 2 - 8, y + 30, x + tw / 2 + 8, y + 54), fill=rgba((8, 10, 14), 200 * al))
                 d.rectangle((x - tw / 2 - 8, y + 30, x - tw / 2 - 5, y + 54), fill=rgba(S.FACTIONS[f][1], 255 * al))
                 d.text((x, y + 42), name, font=fnt, fill=rgba((240, 240, 240), 255 * al), anchor="mm")
