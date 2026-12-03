@@ -879,6 +879,9 @@ class Renderer:
                     x, y = pts[k]
                     d.ellipse((x - 4, y - 4, x + 4, y + 4), fill=rgba((255, 240, 200), 255))
             return
+        if kind == "b29":
+            self.draw_b29_flight(d, A, B, dt)
+            return
         travel = 1.6
         p = ease(dt / travel)
         pts = bezier(A, B, bend, 64, 1.0)
@@ -895,17 +898,79 @@ class Renderer:
                 d.ellipse((x - 6, y - 6, x + 6, y + 6), fill=rgba((255, 220, 150), 255))
                 d.ellipse((x - 14, y - 14, x + 14, y + 14), outline=rgba((255, 150, 60), 120), width=3)
             else:
-                s = (19 if kind == "b29" else 13) * Z
+                s = 13 * Z
                 shape = [(s * 1.4, 0), (-s, s * 0.9), (-s * 0.5, 0), (-s, -s * 0.9)]
-                if kind == "b29":
-                    shape = [(1.45, 0), (1.3, 0.1), (0.3, 0.12), (0.12, 1.45), (-0.12, 1.45), (-0.18, 0.12),
-                             (-1.05, 0.08), (-1.2, 0.5), (-1.35, 0.5), (-1.3, 0), (-1.35, -0.5), (-1.2, -0.5),
-                             (-1.05, -0.08), (-0.18, -0.12), (-0.12, -1.45), (0.12, -1.45), (0.3, -0.12), (1.3, -0.1)]
-                    shape = [(px * s, py * s) for px, py in shape]
                 d.polygon([(x + px * math.cos(ang) - py * math.sin(ang), y + px * math.sin(ang) + py * math.cos(ang))
                            for px, py in shape], fill=rgba(trail if kind == "kamikaze" else (240, 240, 240), 255))
         elif kind in ("missile", "kamikaze"):
             self.draw_pulse(d, B, dt - travel)
+
+    B29_TRAVEL = 8.0
+
+    @staticmethod
+    def _b29_parts():
+        """Top view of a B-29 in metres (x forward, y to starboard): 30.2 m long, 43.1 m span."""
+        def mirror(half):
+            return half + [(x, -y) for x, y in reversed(half)]
+        wing = mirror([(3.1, 1.4), (0.75, 20.6), (0.55, 21.3), (0.1, 21.6), (-1.35, 21.6), (-1.75, 21.2),
+                       (-2.6, 1.4)])
+        tail = mirror([(-10.6, 0.6), (-12.3, 4.6), (-12.7, 5.1), (-13.6, 5.1), (-14.3, 4.7), (-14.4, 0.4)])
+        arc = [-math.pi / 2 + k * math.pi / 16 for k in range(17)]
+        body = ([(-15.1, -0.45), (-11.0, -1.45)] + [(12.4 + 2.7 * math.cos(t), 1.45 * math.sin(t)) for t in arc]
+                + [(-11.0, 1.45), (-15.1, 0.45)])
+        glaze = [(12.6 + 2.45 * math.cos(t), 1.2 * math.sin(t)) for t in arc]
+        nacelles = []
+        for yc in (6.9, -6.9, 12.7, -12.7):
+            aft = -4.6 if abs(yc) < 10 else -3.0
+            nacelles.append([(6.4, yc - 0.55), (6.9, yc - 0.3), (7.0, yc), (6.9, yc + 0.3), (6.4, yc + 0.55),
+                             (5.6, yc + 0.8), (aft + 0.7, yc + 0.7), (aft, yc), (aft + 0.7, yc - 0.7), (5.6, yc - 0.8)])
+        fin = [(-8.2, 0.12), (-15.3, 0.25), (-15.3, -0.25), (-8.2, -0.12), (-5.2, 0)]
+        return dict(body=body, wing=wing, tail=tail, glaze=glaze, nacelles=nacelles, fin=fin,
+                    props=[(7.15, y) for y in (6.9, -6.9, 12.7, -12.7)])
+
+    def draw_b29_flight(self, d, A, B, dt):
+        p = clamp(dt / self.B29_TRAVEL)
+        ang = math.atan2(B[1] - A[1], B[0] - A[0])
+        ca, sa = math.cos(ang), math.sin(ang)
+        x, y = lerp(A[0], B[0], p), lerp(A[1], B[1], p)
+        m = 2.1 * Z
+        fade = 1 - ease((dt - self.B29_TRAVEL + 0.8) / 0.8)
+        if fade <= 0:
+            return
+        L = min(math.dist(A, (x, y)), 320 * Z)
+        for side in (6.9, -6.9, 12.7, -12.7):
+            n = 32
+            for k in range(n):
+                q0, q1 = k / n, (k + 1) / n
+                al = 120 * fade * (1 - q0) ** 1.6 * (0.55 if abs(side) < 10 else 1.0)
+                if al < 4:
+                    continue
+                w0, w1 = side * m * (1 + 0.5 * q0), side * m * (1 + 0.5 * q1)
+                d.line((x - ca * (L * q0 + 10 * m) - sa * w0, y - sa * (L * q0 + 10 * m) + ca * w0,
+                        x - ca * (L * q1 + 10 * m) - sa * w1, y - sa * (L * q1 + 10 * m) + ca * w1),
+                       fill=rgba((236, 238, 242), al), width=max(1, int((1.4 + 2 * q0) * Z)))
+        parts = self._b29_parts()
+
+        def tr(poly, dx=0.0, dy=0.0):
+            return [(x + dx + (px * ca - py * sa) * m, y + dy + (px * sa + py * ca) * m) for px, py in poly]
+        sh = (16 * Z, 22 * Z)
+        for key in ("wing", "tail", "body"):
+            d.polygon(tr(parts[key], *sh), fill=rgba((0, 0, 0), 70 * fade))
+        for poly in parts["nacelles"]:
+            d.polygon(tr(poly, *sh), fill=rgba((0, 0, 0), 70 * fade))
+        metal, edge, dark = (206, 210, 214), (120, 126, 134), (150, 156, 162)
+        d.polygon(tr(parts["tail"]), fill=rgba(metal, 255 * fade), outline=rgba(edge, 255 * fade))
+        d.polygon(tr(parts["wing"]), fill=rgba(metal, 255 * fade), outline=rgba(edge, 255 * fade))
+        for poly in parts["nacelles"]:
+            d.polygon(tr(poly), fill=rgba(dark, 255 * fade), outline=rgba(edge, 255 * fade))
+        d.polygon(tr(parts["body"]), fill=rgba((222, 225, 228), 255 * fade), outline=rgba(edge, 255 * fade))
+        d.polygon(tr(parts["fin"]), fill=rgba(edge, 255 * fade))
+        d.polygon(tr(parts["glaze"]), fill=rgba((96, 120, 140), 230 * fade))
+        for k in range(3):
+            gx = 13.0 + k * 0.6
+            d.line(tr([(gx, -1.0), (gx, 1.0)]), fill=rgba((200, 214, 224), 160 * fade), width=1)
+        for px, py in parts["props"]:
+            d.line(tr([(px, py - 2.5), (px, py + 2.5)]), fill=rgba((40, 40, 44), 90 * fade), width=max(1, int(2 * Z)))
 
     def draw_pulse(self, d, xy, dt, color=(255, 160, 60)):
         if dt < 0 or dt > 3.0:
@@ -920,63 +985,62 @@ class Renderer:
             d.ellipse((x - r, y - r, x + r, y + r), fill=rgba(mixc(color, (255, 255, 230), 0.4), a * fade))
 
     def draw_unit(self, d, xy, faction, code, name, kind, alpha, hp=None, rank="XX", parent=""):
-        """WWII US (FM 21-30) style symbol: frame + branch sign, size above,
-        designation left, parent formation right."""
+        """Counter: FM 21-30 branch symbol with the size mark above it, designation box to its
+        right, strength bar under both, name plate (and parent formation) below."""
         fill, gcol = S.FACTIONS[faction]
         gcol = gcol or (200, 200, 200)
         x, y = xy[0], xy[1] - 10 * (1 - alpha)
         a = 255 * alpha
-        bw, bh = 52, 32
-        x0, y0, x1, y1 = x - bw / 2, y - bh / 2, x + bw / 2, y + bh / 2
-        fd = font("sans_m", 18 if len(code) < 4 else 15)
-        fp = font("sans_m", 15)
-        lw = fd.getlength(code) + 10 if code else 0
-        rw = fp.getlength(parent) + 10 if parent else 0
-        d.rectangle((x0 - lw - 4 + 3, y0 - 18 + 3, x1 + rw + 4 + 3, y1 + (12 if hp is not None else 4) + 3),
-                    fill=rgba((0, 0, 0), a * 0.32))
-        d.rectangle((x0 - lw - 4, y0 - 18, x1 + rw + 4, y1 + (12 if hp is not None else 4)),
-                    fill=rgba((10, 12, 16), a * 0.62))
-        d.text((x, y0 - 3), rank, font=font("sans_m", 14), fill=rgba((248, 244, 232), a), anchor="mb")
-        d.rectangle((x0, y0, x1, y1), fill=rgba(mixc(fill, (255, 255, 255), 0.12), a),
-                    outline=rgba((248, 248, 248), a), width=2)
-        ic = rgba((250, 250, 250), a)
-        if kind in ("inf", "abn", "marine"):
-            d.line((x0 + 1, y0 + 1, x1 - 1, y1 - 1), fill=ic, width=2)
-            d.line((x0 + 1, y1 - 1, x1 - 1, y0 + 1), fill=ic, width=2)
-            if kind == "abn":
-                d.arc((x - 11, y1 - 13, x + 11, y1 + 9), 180, 360, fill=ic, width=2)
-            if kind == "marine":
-                d.line((x, y0 + 6, x, y1 - 6), fill=ic, width=2)
-                d.arc((x - 8, y1 - 16, x + 8, y1 - 4), 0, 180, fill=ic, width=2)
-        elif kind == "cav":
-            d.line((x0 + 1, y1 - 1, x1 - 1, y0 + 1), fill=ic, width=2)
-        elif kind in ("armor", "mech"):
-            d.rounded_rectangle((x0 + 9, y0 + 8, x1 - 9, y1 - 8), 8, outline=ic, width=2)
-            if kind == "mech":
-                d.line((x0 + 1, y1 - 1, x1 - 1, y0 + 1), fill=ic, width=2)
-        elif kind == "art":
-            d.ellipse((x - 5, y - 5, x + 5, y + 5), fill=ic)
-        elif kind == "hq":
-            d.line((x0 + 1, y0 + 1, x1 - 1, y1 - 1), fill=ic, width=2)
-            d.line((x0 + 1, y1 - 1, x1 - 1, y0 + 1), fill=ic, width=2)
-            d.line((x0, y1, x0, y1 + 10), fill=ic, width=2)
-        if code:
-            d.text((x0 - 6, y), code, font=fd, fill=rgba((255, 255, 255), a), anchor="rm")
-        if parent:
-            d.text((x1 + 6, y), parent, font=fp, fill=rgba((214, 214, 206), a), anchor="lm")
+        bw, bh = 54, 34
+        x0, y0 = x - bw / 2, y - bh / 2
+        x1, y1 = x0 + bw, y0 + bh
+        fc = font("sans_m", 17 if len(code) < 4 else 14)
+        cw = max(40, fc.getlength(code) + 14)
+        cx0 = x1 + 4
+        d.text((x0 + 2, y0 - 16), rank, font=font("sans_m", 12), fill=rgba(CREAM, a))
+        d.rectangle((x0 + 3, y0 + 4, cx0 + cw + 3, y1 + 10), fill=rgba((0, 0, 0), a * 0.45))
         if hp is not None:
-            hx0, hx1 = x0 - lw, x1 + rw
-            d.rectangle((hx0, y1 + 4, hx1, y1 + 9), fill=rgba((0, 0, 0), a * 0.9))
+            d.rectangle((x0, y1 + 1, cx0 + cw, y1 + 7), fill=rgba((10, 10, 10), a * 0.9))
             col = mixc((220, 60, 50), (120, 210, 90), clamp((hp - 0.2) / 0.6))
-            d.rectangle((hx0, y1 + 5, hx0 + (hx1 - hx0) * clamp(hp), y1 + 8), fill=rgba(col, a))
-        if not name:
+            d.rectangle((x0 + 1, y1 + 2, x0 + 1 + (cx0 + cw - x0 - 2) * clamp(hp), y1 + 6), fill=rgba(col, a))
+        d.rectangle((x0, y0, x1, y1), fill=rgba(mixc(fill, (255, 255, 255), 0.15), a * 0.95),
+                    outline=rgba((235, 235, 235), a), width=2)
+        ic = rgba((240, 240, 240), a)
+        cx = x0 + bw / 2
+        if kind in ("inf", "abn", "marine", "hq"):
+            d.line((x0 + 3, y0 + 3, x1 - 3, y1 - 3), fill=ic, width=2)
+            d.line((x0 + 3, y1 - 3, x1 - 3, y0 + 3), fill=ic, width=2)
+            if kind == "abn":
+                d.arc((cx - 11, y1 - 13, cx + 11, y1 + 9), 180, 360, fill=ic, width=2)
+            if kind == "marine":
+                d.line((cx, y0 + 6, cx, y1 - 6), fill=ic, width=2)
+                d.arc((cx - 8, y1 - 16, cx + 8, y1 - 4), 0, 180, fill=ic, width=2)
+            if kind == "hq":
+                d.line((x0, y1, x0, y1 + 10), fill=ic, width=2)
+        elif kind == "cav":
+            d.line((x0 + 3, y1 - 3, x1 - 3, y0 + 3), fill=ic, width=2)
+        elif kind in ("armor", "mech"):
+            d.rounded_rectangle((x0 + 10, y0 + 8, x1 - 10, y1 - 8), 9, outline=ic, width=2)
+            if kind == "mech":
+                d.line((x0 + 3, y1 - 3, x1 - 3, y0 + 3), fill=ic, width=2)
+        elif kind == "art":
+            d.ellipse((cx - 5, y - 5, cx + 5, y + 5), fill=ic)
+        d.rectangle((cx0, y0, cx0 + cw, y1), fill=rgba(mixc(fill, (0, 0, 0), 0.2), a * 0.95),
+                    outline=rgba((235, 235, 235), a * 0.8), width=1)
+        d.text((cx0 + cw / 2, y + 1), code, font=fc, fill=rgba((255, 255, 255), a), anchor="mm")
+        if not name and not parent:
             return
         f = font("sans_m", 16)
-        tw = f.getlength(name)
-        ly = y1 + (14 if hp is not None else 7)
-        d.rectangle((x - tw / 2 - 8, ly, x + tw / 2 + 8, ly + 24), fill=rgba((8, 10, 14), a * 0.8))
-        d.rectangle((x - tw / 2 - 8, ly, x - tw / 2 - 5, ly + 24), fill=rgba(gcol, a))
-        d.text((x, ly + 12), name, font=f, fill=rgba((240, 240, 240), a), anchor="mm")
+        fp = font("sans_m", 13)
+        tw = f.getlength(name) if name else 0
+        pw = fp.getlength(parent) + (8 if name else 0) if parent else 0
+        ly = y1 + 10
+        d.rectangle((x0, ly, x0 + tw + pw + 16, ly + 24), fill=rgba((8, 10, 14), a * 0.8))
+        d.rectangle((x0, ly, x0 + 3, ly + 24), fill=rgba(gcol, a))
+        if name:
+            d.text((x0 + 9, ly + 12), name, font=f, fill=rgba((240, 240, 240), a), anchor="lm")
+        if parent:
+            d.text((x0 + 9 + tw + (8 if name else 0), ly + 13), parent, font=fp, fill=rgba((176, 180, 176), a), anchor="lm")
 
     def draw_route(self, d, pts, faction, alpha):
         gcol = S.FACTIONS[faction][1] or (220, 220, 220)
