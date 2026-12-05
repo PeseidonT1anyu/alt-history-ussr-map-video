@@ -16,8 +16,8 @@ from . import geo
 from . import scenes as S
 
 FILM = "ussr"
-FILMS = {"ussr": "src.scenes", "japan": "src.scenes_japan"}
-OUTPUTS = {"ussr": "jiaru_sulian_meiyou_jieti", "japan": "jiaru_riben_meiyou_wutiaojian_touxiang"}
+FILMS = {"ussr": "src.scenes"}
+OUTPUTS = {"ussr": "jiaru_sulian_meiyou_jieti"}
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
